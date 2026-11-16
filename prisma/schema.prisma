@@ -15,8 +15,11 @@ model Workspace {
   updatedAt String  @map("updated_at")
   revision  String?
   ownerId   String? @map("owner_id")
+  // Logto organization the workspace belongs to; null = the owner's personal space.
+  orgId     String? @map("org_id")
 
   @@index([ownerId], map: "workspaces_owner")
+  @@index([orgId], map: "workspaces_org")
   @@map("workspaces")
 }
 
@@ -30,8 +33,9 @@ model AuthUser {
   id       String        @id
   issuer   String
   subject  String
-  name     String
-  sessions AuthSession[]
+  name        String
+  sessions    AuthSession[]
+  memberships AuthMembership[]
 
   @@unique([issuer, subject])
   @@map("auth_users")
@@ -43,9 +47,24 @@ model AuthSession {
   // Legacy SQLite INTEGER values must be selected as CAST(expires_at AS TEXT).
   expiresAt BigInt   @map("expires_at")
   idToken   String   @map("id_token")
+  // Team the dashboard is scoped to; null = personal space.
+  activeOrgId String? @map("active_org_id")
   user      AuthUser @relation(fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@map("auth_sessions")
+}
+
+// Organization memberships as asserted by the identity provider at sign-in.
+// roles is a JSON array of organization role names.
+model AuthMembership {
+  userId  String   @map("user_id")
+  orgId   String   @map("org_id")
+  orgName String   @map("org_name")
+  roles   String
+  user    AuthUser @relation(fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([userId, orgId])
+  @@map("auth_memberships")
 }
 
 model AuthTransaction {

@@ -1,4 +1,4 @@
-import { requireOwnedWorkspace } from "@/app/lib/auth/access";
+import { requireWorkspaceAccess } from "@/app/lib/auth/access";
 import { resolveWorkspaceTree } from "@/app/lib/workspace/resolver";
 import { quoteETag, errorResponse } from "@/app/lib/workspace/api-helpers";
 import {
@@ -55,7 +55,7 @@ export async function GET(request: Request, { params }: Context) {
 // API) so a workspace that changed mid-generation is retried up to 3 times.
 export async function POST(request: Request, { params }: Context) {
   const { workspaceId } = await params;
-  const auth = await requireOwnedWorkspace(workspaceId, request);
+  const auth = await requireWorkspaceAccess(workspaceId, request);
   if (!auth.ok) return auth.response;
   try {
     const result = await withGenerationSlot(workspaceId, async () => {

@@ -42,6 +42,8 @@ export type WorkspaceRow = {
   createdAt: string;
   updatedAt: string;
   revision: string | null;
+  ownerId: string | null;
+  orgId: string | null;
 };
 
 export type WorkspaceLimits = {
@@ -74,5 +76,13 @@ export type WorkspaceSummary = {
   revision: string | null;
   createdAt: string;
   updatedAt: string;
+  canDelete: boolean;
+};
+
+// A team (Logto organization) the signed-in user belongs to.
+export type TeamSummary = {
+  id: string;
+  name: string;
+  roles: string[];
 };
 

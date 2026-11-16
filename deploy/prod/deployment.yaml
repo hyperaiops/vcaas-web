@@ -99,15 +99,18 @@ spec:
               value: "0.0.0.0"
             - name: PORT
               value: "3000"
-            # Public HTTPS origin; must match the Authing-registered callbacks.
+            # Public HTTPS origin; must match the Logto-registered redirect URIs.
             - name: AUTH_ORIGIN
               value: https://vibe-coding.host
             - name: PI_BRIDGE_ALLOWED_ORIGIN
               value: https://vibe-coding.host
+            # Logto application issuer and client ID (see .env.example).
             - name: AUTH_ISSUER
-              value: https://vibe-coding-host.authing.cn/oidc
+              value: https://<tenant-id>.logto.app/oidc
             - name: AUTH_CLIENT_ID
-              value: 6aae0a13969a9131274d7e08
+              value: <logto-app-id>
+            - name: AUTH_ID_TOKEN_SIGNING_ALG
+              value: ES384
             - name: AUTH_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:

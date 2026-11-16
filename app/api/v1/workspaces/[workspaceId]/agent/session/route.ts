@@ -1,4 +1,4 @@
-import { requireOwnedWorkspace } from "@/app/lib/auth/access";
+import { requireWorkspaceAccess } from "@/app/lib/auth/access";
 import { changeAgentSession, getCurrentTranscript } from "@/app/lib/bridge/session";
 import { jsonResponse, errorResponse } from "@/app/lib/workspace/api-helpers";
 import { agentError, isClientId, readAgentBody } from "../lease";
@@ -9,7 +9,7 @@ type Context = { params: Promise<{ workspaceId: string }> };
 
 export async function GET(request: Request, { params }: Context) {
   const { workspaceId } = await params;
-  const auth = await requireOwnedWorkspace(workspaceId, request);
+  const auth = await requireWorkspaceAccess(workspaceId, request);
   if (!auth.ok) return auth.response;
   const clientId = new URL(request.url).searchParams.get("clientId");
   if (!isClientId(clientId)) return errorResponse(400, "INVALID_AGENT_LEASE", "请提供有效的页面租约。", { messageKey: "agent.invalidLease" });
@@ -22,7 +22,7 @@ export async function GET(request: Request, { params }: Context) {
 
 export async function POST(request: Request, { params }: Context) {
   const { workspaceId } = await params;
-  const auth = await requireOwnedWorkspace(workspaceId, request);
+  const auth = await requireWorkspaceAccess(workspaceId, request);
   if (!auth.ok) return auth.response;
   const body = await readAgentBody(request);
   if (!isClientId(body.clientId)) return errorResponse(400, "INVALID_AGENT_LEASE", "请提供有效的页面租约。", { messageKey: "agent.invalidLease" });

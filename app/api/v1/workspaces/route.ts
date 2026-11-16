@@ -5,26 +5,33 @@ import { jsonResponse, errorResponse } from "@/app/lib/workspace/api-helpers";
 import { listWorkspaces, countWorkspaces, createWorkspace, workspaceIdUsed, WorkspaceError } from "@/app/lib/db";
 import { requireUser } from "@/app/lib/auth/access";
 import { getUserQuotas } from "@/app/lib/workspace/usage";
-import { isValidWorkspaceId, type WorkspaceRow } from "@/app/lib/workspace/types";
+import { isValidWorkspaceId, type WorkspaceRow, type WorkspaceSummary } from "@/app/lib/workspace/types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-function publicWorkspace(row: WorkspaceRow) {
-  return { id: row.id, name: row.name, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt };
+function publicWorkspace(row: WorkspaceRow & { canDelete: boolean }): WorkspaceSummary {
+  return {
+    id: row.id, name: row.name, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt,
+    canDelete: row.canDelete,
+  };
 }
 
+// Lists the session's active team, or the personal space when none is selected.
 export async function GET() {
   const auth = await requireUser();
   if (!auth.ok) return auth.response;
-  const rows = await listWorkspaces(auth.user.id);
+  const { id: userId, activeOrgId } = auth.user;
+  const rows = await listWorkspaces(userId, activeOrgId);
+  const usedWorkspaces = await countWorkspaces(userId);
   // Disk usage is intentionally NOT measured here — walking every workspace on
   // each dashboard load is too slow. The chat page measures its own workspace
   // via the agent/quota endpoint; the dashboard only reports project count.
   const { maxWorkspaces } = getUserQuotas();
   return jsonResponse({
     apiVersion: "v1",
-    quota: { maxWorkspaces, usedWorkspaces: rows.length },
+    orgId: activeOrgId,
+    quota: { maxWorkspaces, usedWorkspaces },
     workspaces: rows.map(publicWorkspace),
   });
 }
@@ -74,8 +81,8 @@ export async function POST(request: Request) {
         recursive: true,
         filter: (source) => source === src || !SKIP_NAMES.has(path.basename(source)),
       });
-      const row = await createWorkspace({ id: finalId, name, rootPath: workspacePath, ownerId: auth.user.id });
-      return jsonResponse({ apiVersion: "v1", workspace: publicWorkspace(row) }, 201);
+      const row = await createWorkspace({ id: finalId, name, rootPath: workspacePath, ownerId: auth.user.id, orgId: auth.user.activeOrgId });
+      return jsonResponse({ apiVersion: "v1", workspace: publicWorkspace({ ...row, canDelete: true }) }, 201);
     } catch (error) {
       // Only remove the directory reserved by this request, never an existing project.
       await fs.rm(workspacePath, { recursive: true, force: true });

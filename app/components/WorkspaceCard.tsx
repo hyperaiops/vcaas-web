@@ -71,14 +71,16 @@ export default function WorkspaceCard({ workspace, onDelete, deleting }: Props) 
         >
           {C.open} <span aria-hidden="true">↗</span>
         </Link>
-        <button
-          type="button"
-          onClick={handleDelete}
-          disabled={deleting}
-          className="min-h-10 rounded-md border border-[#e8c9c5] px-3 py-2 text-[13px] font-medium text-[#a34a42] hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {deleting ? C.deleting : C.delete}
-        </button>
+        {workspace.canDelete && (
+          <button
+            type="button"
+            onClick={handleDelete}
+            disabled={deleting}
+            className="min-h-10 rounded-md border border-[#e8c9c5] px-3 py-2 text-[13px] font-medium text-[#a34a42] hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {deleting ? C.deleting : C.delete}
+          </button>
+        )}
       </div>
     </div>
   );

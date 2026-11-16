@@ -3,7 +3,9 @@ import { createHash, randomBytes, randomUUID, createCipheriv, createDecipheriv }
 import { getPrisma } from "../db";
 import { authConfig } from "./config";
 
-export type User = { id: string; name: string };
+// activeOrgId is the team the dashboard is scoped to; null = personal space.
+export type User = { id: string; name: string; activeOrgId: string | null };
+export type Membership = { orgId: string; name: string; roles: string[] };
 export type LoginTransaction = { state: string; nonce: string; verifier: string; returnTo: string };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const randomToken = () => randomBytes(32).toString("base64url");
@@ -49,7 +51,11 @@ export async function consumeLogin(token: string): Promise<LoginTransaction | nu
   return { state: row.state, nonce: row.nonce, verifier: row.verifier, returnTo: row.return_to };
 }
 
-export async function createSession(subject: string, name: string, idToken: string, tokenExpiry: number): Promise<{ token: string; expiresAt: number }> {
+// Memberships are replaced on every sign-in: the provider's claims are the
+// source of truth, so leaving a team takes effect at the next login.
+export async function createSession(
+  subject: string, name: string, idToken: string, tokenExpiry: number, memberships: Membership[] = [],
+): Promise<{ token: string; expiresAt: number }> {
   const db = await getPrisma();
   const issuer = authConfig().issuer;
   const token = randomToken();
@@ -66,6 +72,13 @@ export async function createSession(subject: string, name: string, idToken: stri
       update: { name },
       select: { id: true },
     });
+    await tx.authMembership.deleteMany({ where: { userId: user.id } });
+    for (const membership of memberships) {
+      await tx.authMembership.create({
+        data: { userId: user.id, orgId: membership.orgId, orgName: membership.name, roles: JSON.stringify(membership.roles) },
+        select: { orgId: true },
+      });
+    }
     await tx.authSession.create({
       data: { tokenHash: hash(token), userId: user.id, expiresAt: BigInt(expiresAt), idToken: encrypted },
       select: { tokenHash: true },
@@ -78,9 +91,38 @@ export async function sessionUser(token: string): Promise<User | null> {
   const db = await getPrisma();
   const session = await db.authSession.findFirst({
     where: { tokenHash: hash(token), expiresAt: { gt: BigInt(Date.now()) }, user: { issuer: authConfig().issuer } },
-    select: { user: { select: { id: true, name: true } } },
+    select: { activeOrgId: true, user: { select: { id: true, name: true } } },
   });
-  return session?.user ?? null;
+  if (!session) return null;
+  // The active team only counts while the user is still a member of it.
+  const activeOrgId = session.activeOrgId && await db.authMembership.findUnique({
+    where: { userId_orgId: { userId: session.user.id, orgId: session.activeOrgId } }, select: { orgId: true },
+  }) ? session.activeOrgId : null;
+  return { ...session.user, activeOrgId };
+}
+
+export async function listMemberships(userId: string): Promise<Membership[]> {
+  const db = await getPrisma();
+  const rows = await db.authMembership.findMany({
+    where: { userId }, select: { orgId: true, orgName: true, roles: true }, orderBy: [{ orgName: "asc" }, { orgId: "asc" }],
+  });
+  return rows.map((row) => {
+    let roles: unknown;
+    try { roles = JSON.parse(row.roles); } catch { roles = []; }
+    return { orgId: row.orgId, name: row.orgName, roles: Array.isArray(roles) ? roles.filter((r): r is string => typeof r === "string") : [] };
+  });
+}
+
+// Returns false when orgId is not one of the session user's teams.
+export async function setActiveOrg(token: string, orgId: string | null): Promise<boolean> {
+  const user = await sessionUser(token);
+  if (!user) return false;
+  const db = await getPrisma();
+  if (orgId !== null && !(await db.authMembership.findUnique({
+    where: { userId_orgId: { userId: user.id, orgId } }, select: { orgId: true },
+  }))) return false;
+  await db.authSession.update({ where: { tokenHash: hash(token) }, data: { activeOrgId: orgId }, select: { tokenHash: true } });
+  return true;
 }
 
 export async function revokeSession(token: string): Promise<string | null> {

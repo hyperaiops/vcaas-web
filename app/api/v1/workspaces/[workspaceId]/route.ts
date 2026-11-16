@@ -2,8 +2,8 @@ import fs from "node:fs/promises";
 import { resolveWorkspaceTree } from "@/app/lib/workspace/resolver";
 import { jsonResponse, errorResponse } from "@/app/lib/workspace/api-helpers";
 import { findSnapshot, SNAPSHOT_FORMAT } from "@/app/lib/workspace/snapshot";
-import { deleteWorkspace } from "@/app/lib/db";
-import { requireOwnedWorkspace } from "@/app/lib/auth/access";
+import { canManageWorkspace, deleteWorkspace } from "@/app/lib/db";
+import { requireWorkspaceAccess } from "@/app/lib/auth/access";
 import { forceShutdown } from "@/app/lib/bridge/session";
 import { getWorkspaceLimits } from "@/app/lib/workspace/limits";
 
@@ -45,11 +45,15 @@ export async function GET(_request: Request, { params }: Context) {
 // DELETE — remove a workspace: its on-disk files first, then the DB row.
 // Deleting files before the row means a crash between the two leaves an
 // orphaned DB row (re-deletable) rather than orphaned files referencing nothing.
+// In a team, only the creator or an organization admin/owner may delete.
 export async function DELETE(_request: Request, { params }: Context) {
   const { workspaceId } = await params;
-  const auth = await requireOwnedWorkspace(workspaceId, _request);
+  const auth = await requireWorkspaceAccess(workspaceId, _request);
   if (!auth.ok) return auth.response;
   const { workspace } = auth;
+  if (!(await canManageWorkspace(workspaceId, auth.user.id))) {
+    return errorResponse(403, "WORKSPACE_FORBIDDEN", "只有工作区创建者或团队管理员可以删除该工作区。");
+  }
   try {
     await forceShutdown(workspaceId);
   } catch {

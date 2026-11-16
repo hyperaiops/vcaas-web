@@ -100,6 +100,16 @@ on disk under `{WORKSPACE_FILES_ROOT}/{id}/` and are walked at request time.
 - `app/lib/webcontainer-tree.ts` — `toFileSystemTree`: converts the tree API
   response into `@webcontainer/api`'s `FileSystemTree` for `wc.mount()`.
 
+### Auth & teams (Logto)
+- `app/lib/auth/*` — OIDC sign-in against Logto (`openid-client`), sessions in
+  SQLite (`auth_users`, `auth_sessions`). Teams = Logto organizations; the
+  callback stores them in `auth_memberships` from the ID token
+  (`organizations`, `organization_roles`) — see `auth/organizations.ts`.
+- `workspaces.org_id` NULL = personal space, else team workspace. Always gate
+  workspace access through `requireWorkspaceAccess` / `getAccessibleWorkspace`
+  (owner or team member); deletion through `canManageWorkspace` (creator or org
+  role `owner`/`admin`). `auth_sessions.active_org_id` scopes the dashboard.
+
 ## Key conventions & gotchas
 
 - **Path alias**: `@/*` → `./*` (e.g. `@/app/lib/db`). The `template/` dir is a

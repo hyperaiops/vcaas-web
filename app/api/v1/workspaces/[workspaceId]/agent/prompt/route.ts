@@ -4,11 +4,11 @@
 // server-side ws. The assistant's streamed response is read from the sibling
 // `events` SSE route. Body: { clientId, turnId, message, revision }.
 
-import { requireOwnedWorkspace } from "@/app/lib/auth/access";
+import { requireWorkspaceAccess } from "@/app/lib/auth/access";
 import { sendPrompt } from "@/app/lib/bridge/session";
 import { agentError, isClientId, readAgentBody } from "../lease";
 import { jsonResponse, errorResponse } from "@/app/lib/workspace/api-helpers";
-import { getOwnedWorkspace } from "@/app/lib/db";
+import { getAccessibleWorkspace } from "@/app/lib/db";
 import { getUserQuotas, workspaceDiskUsage, formatBytes } from "@/app/lib/workspace/usage";
 
 export const runtime = "nodejs";
@@ -18,7 +18,7 @@ type Context = { params: Promise<{ workspaceId: string }> };
 
 export async function POST(request: Request, { params }: Context) {
   const { workspaceId } = await params;
-  const auth = await requireOwnedWorkspace(workspaceId, request);
+  const auth = await requireWorkspaceAccess(workspaceId, request);
   if (!auth.ok) return auth.response;
   const body = await readAgentBody(request);
   if (!isClientId(body.clientId)) return errorResponse(400, "INVALID_AGENT_LEASE", "请提供有效的页面租约。", { messageKey: "agent.invalidLease" });
@@ -30,7 +30,7 @@ export async function POST(request: Request, { params }: Context) {
   // Disk quota gate: over the per-project ceiling the agent stays usable for
   // reading the workspace but refuses new prompts until the user trims files.
   const { maxAgentBytes } = getUserQuotas();
-  const row = await getOwnedWorkspace(workspaceId, auth.user.id);
+  const row = await getAccessibleWorkspace(workspaceId, auth.user.id);
   if (row) {
     const used = await workspaceDiskUsage(row.rootPath).catch(() => null);
     if (used !== null && used > maxAgentBytes) {

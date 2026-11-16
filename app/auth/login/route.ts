@@ -1,7 +1,7 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import * as oidc from "openid-client";
-import { authConfig, cookieOptions, TRANSACTION_COOKIE } from "@/app/lib/auth/config";
+import { AUTH_SCOPES, authConfig, cookieOptions, TRANSACTION_COOKIE } from "@/app/lib/auth/config";
 import { oidcClient, safeReturnTo } from "@/app/lib/auth/oidc";
 import { consumeLogin, saveLogin } from "@/app/lib/auth/store";
 import { formatApiMessage } from "@/app/lib/i18n/api-messages";
@@ -21,7 +21,7 @@ export async function GET(request: Request) {
     const browserLocale = (request.headers.get("accept-language") ?? "").split(",")[0]?.trim().toLowerCase() ?? "";
     const uiLocales = browserLocale.startsWith("en") ? "en" : "zh-CN";
     const url = oidc.buildAuthorizationUrl(client, {
-      redirect_uri: config.callback, response_type: "code", scope: "openid profile email", ui_locales: uiLocales,
+      redirect_uri: config.callback, response_type: "code", scope: AUTH_SCOPES, ui_locales: uiLocales,
       code_challenge: await oidc.calculatePKCECodeChallenge(verifier), code_challenge_method: "S256", state, nonce,
     });
     const jar = await cookies();

@@ -5,14 +5,18 @@ import WorkspaceCard from "./WorkspaceCard";
 import UserMenu from "./UserMenu";
 import { authenticatedFetch } from "@/app/lib/auth/client";
 import { useMessages } from "@/app/lib/i18n/context";
-import type { WorkspaceSummary } from "@/app/lib/workspace/types";
+import type { TeamSummary, WorkspaceSummary } from "@/app/lib/workspace/types";
 
 type Quota = { maxWorkspaces: number; usedWorkspaces: number };
 
-export default function WorkspaceDashboard({ userName, canLogout = true }: { userName: string; canLogout?: boolean }) {
+type Props = { userName: string; canLogout?: boolean; teams?: TeamSummary[]; initialTeamId?: string | null };
+
+export default function WorkspaceDashboard({ userName, canLogout = true, teams = [], initialTeamId = null }: Props) {
   const m = useMessages();
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [quota, setQuota] = useState<Quota | null>(null);
+  const [teamId, setTeamId] = useState<string | null>(initialTeamId);
+  const [switching, setSwitching] = useState(false);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -92,6 +96,30 @@ export default function WorkspaceDashboard({ userName, canLogout = true }: { use
     }
   }
 
+  async function switchTeam(next: string | null) {
+    if (next === teamId || switching) return;
+    setSwitching(true);
+    setError(null);
+    try {
+      const res = await authenticatedFetch("/api/v1/teams/active", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ teamId: next }),
+      });
+      if (!res.ok) throw new Error(m.dashboard.requestFailed({ status: String(res.status) }));
+      setTeamId(next);
+      setLoading(true);
+      await refreshWorkspaces();
+    } catch (err) {
+      console.error("Team switch failed", err);
+      setError(m.dashboard.teamSwitchFailed);
+    } finally {
+      setSwitching(false);
+    }
+  }
+
+  const activeTeam = teams.find((team) => team.id === teamId) ?? null;
+
   async function deleteWorkspace(id: string) {
     setDeletingId(id);
     setError(null);
@@ -122,6 +150,20 @@ export default function WorkspaceDashboard({ userName, canLogout = true }: { use
               {m.dashboard.quotaSummary({ count: quota.usedWorkspaces, maxCount: quota.maxWorkspaces })}
             </span>
           )}
+          {teams.length > 0 && (
+            <select
+              aria-label={m.dashboard.teamSwitchLabel}
+              value={teamId ?? ""}
+              disabled={switching}
+              onChange={(event) => void switchTeam(event.target.value || null)}
+              className="ml-3 min-w-0 max-w-48 truncate rounded-md border border-[#b6b8ac] bg-white px-2 py-1.5 text-sm text-[var(--brand-ink)] disabled:opacity-50"
+            >
+              <option value="">{m.dashboard.personalSpace}</option>
+              {teams.map((team) => (
+                <option key={team.id} value={team.id}>{team.name}</option>
+              ))}
+            </select>
+          )}
           <UserMenu name={userName} canLogout={canLogout} />
         </div>
       </header>
@@ -131,9 +173,9 @@ export default function WorkspaceDashboard({ userName, canLogout = true }: { use
           <div className="flex flex-col items-stretch gap-6 border-b border-[var(--brand-line)] pb-8 sm:flex-row sm:items-end sm:justify-between">
             <div>
               <p className="mb-3 flex items-center gap-2 text-sm font-semibold tracking-wide text-[#697557]"><span className="h-2 w-2 rounded-full bg-[#799b39]" aria-hidden="true" />{m.dashboard.heroTagline}</p>
-              <h1 className="text-3xl font-extrabold tracking-tight sm:text-5xl">{m.dashboard.myWorkspaces}<span className="text-[var(--brand-purple)]">.</span></h1>
+              <h1 className="text-3xl font-extrabold tracking-tight sm:text-5xl">{activeTeam ? m.dashboard.teamWorkspaces({ team: activeTeam.name }) : m.dashboard.myWorkspaces}<span className="text-[var(--brand-purple)]">.</span></h1>
               <p className="mt-3 max-w-xl text-sm leading-relaxed text-[var(--brand-muted)] sm:text-base">
-{m.dashboard.heroDescription}
+{activeTeam ? m.dashboard.teamDescription : m.dashboard.heroDescription}
               </p>
             </div>
             <button

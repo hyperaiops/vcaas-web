@@ -4,6 +4,7 @@ import * as oidc from "openid-client";
 import { authConfig, cookieOptions, SESSION_COOKIE, TRANSACTION_COOKIE } from "@/app/lib/auth/config";
 import { oidcClient } from "@/app/lib/auth/oidc";
 import { oidcDiagnostic, oidcFailureHint } from "@/app/lib/auth/diagnostics";
+import { membershipsFromClaims } from "@/app/lib/auth/organizations";
 import { consumeLogin, createSession, revokeSession } from "@/app/lib/auth/store";
 import { formatApiMessage, type ApiMessageArgs, type ApiMessageKey } from "@/app/lib/i18n/api-messages";
 
@@ -47,9 +48,17 @@ export async function GET(request: Request) {
     });
     const claims = tokens.claims();
     if (!claims?.sub || !tokens.id_token || !claims.exp) throw new LoginCallbackError("IDENTITY_CLAIMS_MISSING");
-    const name = typeof claims.name === "string" ? claims.name : typeof claims.preferred_username === "string" ? claims.preferred_username : "用户";
+    const name = [claims.name, claims.username, claims.preferred_username, claims.email]
+      .find((value): value is string => typeof value === "string" && !!value.trim()) ?? "用户";
+    // Team names are only in userinfo. Team access never depends on it: IDs and
+    // roles come from the signed ID token, so a failed lookup just shows IDs.
+    stage = "userinfo";
+    let userinfo: Record<string, unknown> = {};
+    if (Array.isArray(claims.organizations) && claims.organizations.length > 0) {
+      try { userinfo = await oidc.fetchUserInfo(client, tokens.access_token, claims.sub); } catch { /* Fall back to IDs. */ }
+    }
     stage = "session-creation";
-    const session = await createSession(claims.sub, name, tokens.id_token, claims.exp);
+    const session = await createSession(claims.sub, name, tokens.id_token, claims.exp, membershipsFromClaims(claims, userinfo));
     const previous = jar.get(SESSION_COOKIE)?.value;
     if (previous) await revokeSession(previous);
     response = NextResponse.redirect(new URL(transaction.returnTo, config.origin));

@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { requireOwnedWorkspace } from "@/app/lib/auth/access";
+import { requireWorkspaceAccess } from "@/app/lib/auth/access";
 import { resolveSafeFilePath, WorkspacePathError } from "@/app/lib/workspace/paths";
 import { jsonResponse, errorResponse } from "@/app/lib/workspace/api-helpers";
 import { getWorkspaceLimits } from "@/app/lib/workspace/limits";
@@ -33,7 +33,7 @@ async function readBytes(request: Request, maxBytes: number): Promise<Buffer | n
 }
 export async function PUT(request: Request, { params }: Context) {
   const { workspaceId, path: segments } = await params;
-  const auth = await requireOwnedWorkspace(workspaceId, request);
+  const auth = await requireWorkspaceAccess(workspaceId, request);
   if (!auth.ok) return auth.response;
   const { workspace } = auth;
 

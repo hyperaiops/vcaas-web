@@ -5,7 +5,7 @@
 
 import { buildTree, WorkspaceTreeError, type BuiltTree } from "./builder";
 import { updateWorkspaceRevision } from "../db";
-import { requireOwnedWorkspace } from "../auth/access";
+import { requireWorkspaceAccess } from "../auth/access";
 import { errorResponse } from "./api-helpers";
 import type { WorkspaceLimits, WorkspaceRow } from "./types";
 
@@ -17,7 +17,7 @@ export async function resolveWorkspaceTree(
   workspaceId: string,
   limits?: WorkspaceLimits,
 ): Promise<ResolveResult> {
-  const auth = await requireOwnedWorkspace(workspaceId);
+  const auth = await requireWorkspaceAccess(workspaceId);
   if (!auth.ok) return auth;
   const { workspace } = auth;
   try {

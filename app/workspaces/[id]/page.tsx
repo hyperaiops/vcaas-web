@@ -1,7 +1,7 @@
 import {notFound, redirect} from "next/navigation";
 import Script from "next/script";
 import {currentUser} from "@/app/lib/auth/access";
-import {getOwnedWorkspace} from "@/app/lib/db";
+import {getAccessibleWorkspace} from "@/app/lib/db";
 import WorkspaceEditor from "@/app/components/WorkspaceEditor";
 
 export const dynamic = "force-dynamic";
@@ -10,7 +10,7 @@ export default async function WorkspaceEditorPage({params}: { params: Promise<{ 
     const {id} = await params;
     const user = await currentUser();
     if (!user) redirect(`/auth/login?returnTo=${encodeURIComponent(`/workspaces/${id}`)}`);
-    if (!(await getOwnedWorkspace(id, user.id))) notFound();
+    if (!(await getAccessibleWorkspace(id, user.id))) notFound();
     return (
         <>
             <WorkspaceEditor userName={user.name}/>

@@ -1,6 +1,6 @@
 import "server-only";
 import { cookies } from "next/headers";
-import { getOwnedWorkspace } from "../db";
+import { getAccessibleWorkspace } from "../db";
 import { errorResponse } from "../workspace/api-helpers";
 import { authConfig, SESSION_COOKIE } from "./config";
 import { sessionUser } from "./store";
@@ -26,10 +26,11 @@ export async function requireUser(request?: Request) {
   return { ok: true as const, user };
 }
 
-export async function requireOwnedWorkspace(workspaceId: string, request?: Request) {
+// Personal workspaces are reachable by their owner; team workspaces by any member.
+export async function requireWorkspaceAccess(workspaceId: string, request?: Request) {
   const auth = await requireUser(request);
   if (!auth.ok) return auth;
-  const workspace = await getOwnedWorkspace(workspaceId, auth.user.id);
+  const workspace = await getAccessibleWorkspace(workspaceId, auth.user.id);
   if (!workspace) return { ok: false as const, response: errorResponse(404, "WORKSPACE_NOT_FOUND", "未找到该工作区。", { messageKey: "workspace.notFound" }) };
   return { ...auth, workspace };
 }

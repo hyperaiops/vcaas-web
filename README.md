@@ -72,26 +72,28 @@ kubectl -n agents port-forward --address localhost svc/webcontainer 3000:3000
 # 打开 http://localhost:3000/（同时监听 IPv4 和 IPv6 回环地址）
 ```
 
-保持端口转发进程运行。它不会创建公网入口，也不会改变生产环境的 Authing HTTPS 回调。
+保持端口转发进程运行。它不会创建公网入口，也不会改变生产环境的 Logto HTTPS 回调。
 
-## Authing single sign-on
+## Logto single sign-on and teams
 
-The app uses OIDC authorization code + PKCE S256, state and nonce. ID tokens
-are validated against the issuer's JWKS with **RS256**. Configure this signing
-algorithm in the Authing application. Access tokens and client secrets remain
-server-side; the encrypted ID token is used only as the standard `id_token_hint`
-when redirecting to Authing logout. No tokens are stored in browser localStorage.
-Browser sessions use Secure, HttpOnly, SameSite=Lax cookies. Sessions are
-revocable, persist in SQLite, and expire at the earlier of eight hours or ID-token
-expiry. Refresh tokens are not requested; sign in again after expiry.
+The app uses OIDC authorization code + PKCE S256, state and nonce against a
+[Logto](https://logto.io) "Traditional web" application. ID tokens are validated
+against the issuer's JWKS with the algorithm in `AUTH_ID_TOKEN_SIGNING_ALG`
+(default **ES384**, Logto's EC keys; set `RS256` if the tenant's OIDC private keys
+were rotated to RSA). Symmetric (`HS*`) and `none` algorithms are rejected. Access
+tokens and client secrets remain server-side; the encrypted ID token is used only
+as the standard `id_token_hint` when redirecting to Logto sign-out. No tokens are
+stored in browser localStorage. Browser sessions use Secure, HttpOnly,
+SameSite=Lax cookies. Sessions are revocable, persist in SQLite, and expire at the
+earlier of eight hours or ID-token expiry. Refresh tokens are not requested; sign
+in again after expiry.
 
-Configure these exact URLs in Authing:
+Configure these exact URLs in the Logto application:
 
 | Setting | URL |
 | --- | --- |
-| Login callback | `https://vibe-coding.host/auth/callback` |
-| Logout callback | `https://vibe-coding.host/` |
-| Login initiation | `https://vibe-coding.host/auth/login` |
+| Redirect URI | `https://vibe-coding.host/auth/callback` |
+| Post sign-out redirect URI | `https://vibe-coding.host/` |
 
 Set `AUTH_ORIGIN`, `AUTH_ISSUER`, and `AUTH_CLIENT_ID` as shown in `.env.example`.
 Set `AUTH_CLIENT_SECRET` and `AUTH_SESSION_KEY` only in the server environment
@@ -100,14 +102,41 @@ with `openssl rand -hex 32`. Never bake secrets into Docker build arguments or
 client bundles. Rotate any secret disclosed in chat or logs. Keep the session key
 stable across restarts; changing it prevents provider logout for old sessions.
 
+### Teams (multi-tenancy)
+
+Teams are **Logto organizations**. Sign-in requests the
+`urn:logto:scope:organizations` and `urn:logto:scope:organization_roles` scopes;
+team IDs and roles are read from the signed ID token (`organizations`,
+`organization_roles` = `"<orgId>:<role>"`), and team names from userinfo
+(`organization_data`). Memberships are replaced at every sign-in, so membership
+changes made in Logto take effect at the user's next login.
+
+- Each user has a **personal space** (`workspaces.org_id IS NULL`) plus one space
+  per team. The dashboard's team switcher sets the session's active team; new
+  workspaces are created in it.
+- Any team member can open and edit the team's workspaces. Deleting requires the
+  workspace's creator or an organization role named `owner` or `admin`.
+- Create organizations, roles (`owner`, `admin`, `member`), and memberships in the
+  Logto Console (or its Management API). The app does not manage teams itself.
+
 The registered HTTPS origin must reach the application through a trusted ingress
 or equivalent TLS endpoint. The supplied ClusterIP Service does **not** create
-DNS, HTTPS ingress, certificates, or Authing application configuration. Local HTTP
+DNS, HTTPS ingress, certificates, or Logto application configuration. Local HTTP
 port-forwarding alone cannot complete this production callback flow.
+
+
+### Local SSO on localhost (simplest)
+
+For plain `pnpm dev`, set `AUTH_ORIGIN=http://localhost:3000` and add
+`http://localhost:3000/auth/callback` to the Logto application's redirect URIs and
+`http://localhost:3000/` to its post sign-out redirect URIs. Local HTTP uses separate
+non-Secure, HttpOnly cookies without the `__Host-` prefix; this exception is limited
+to loopback hosts outside production. Always open `http://localhost:3000`
+consistently rather than switching between it and `127.0.0.1`.
 
 ### Local SSO with the production hostname
 
-Local development uses the same Authing SSO as production, including when
+Local development uses the same Logto SSO as production, including when
 `PI_RUNTIME_MODE=local`. To test `https://vibe-coding.host` against the local
 application:
 
@@ -121,7 +150,7 @@ application:
    paths outside the repository. The files are mounted read-only, and Docker Compose
    will fail if they are missing.
 3. Set `AUTH_ORIGIN=https://vibe-coding.host`, `AUTH_CLIENT_SECRET`, and
-   `AUTH_SESSION_KEY` in `.env.local`, and ensure the Authing URLs above are
+   `AUTH_SESSION_KEY` in `.env.local`, and ensure the Logto URLs above are
    registered. Set `PI_RUNTIME_MODE=local`, run `pnpm dev`, and keep it running.
    The Next.js development server binds to `127.0.0.1:3000`.
 4. Start Envoy with Docker Desktop:
@@ -137,7 +166,7 @@ application:
    preserves the Host and HTTPS scheme, supports WebSocket upgrades, and keeps
    event streams open. Port 443 must be free before starting. For a proxy-only
    connectivity test, set `ENVOY_HTTPS_PORT` to an unused port; the alternate
-   origin is not the registered Authing callback and will not complete SSO.
+   origin is not a registered Logto redirect URI and will not complete SSO.
    Restart Envoy after replacing the certificate or key.
 
    If Envoy cannot reach the app, check that Docker Desktop can reach the
@@ -155,14 +184,15 @@ local testing. Use a separate browser profile: local and production share an
 origin and therefore cookies, and SSO logout may affect the production session.
 Do not expose the proxy or development server to the network: the local agent can
 execute commands on this host. Workspaces created by the former local administrator
-remain in SQLite but are not automatically assigned to an Authing user.
+remain in SQLite but are not automatically assigned to a Logto user.
 
 For local HTTP debugging of a production container, `AUTH_ALLOW_HTTP_LOCALHOST`
 is an explicit opt-in; the supplied production deployment leaves it disabled and
 uses HTTPS. Remote HTTP remains rejected.
 
-Every workspace API checks the signed-in owner before filesystem or agent
-operations. Missing sessions return JSON 401, and non-owned workspaces return 404.
+Every workspace API checks that the signed-in user owns the workspace (personal
+space) or belongs to its team before filesystem or agent operations. Missing
+sessions return JSON 401, and inaccessible workspaces return 404.
 Mutation requests require an Origin matching `AUTH_ORIGIN`. Project IDs are never
 recycled, even after deletion, so a new owner cannot inherit an old agent session
 or CR. Health checks remain public. The unused `/api/chat` CLI endpoint returns 410 for owned workspaces:

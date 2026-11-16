@@ -5,7 +5,7 @@
 // Credentials remain server-side; the browser POSTs prompts and reads an SSE
 // event stream rather than connecting to the agent directly.
 
-import { requireOwnedWorkspace } from "@/app/lib/auth/access";
+import { requireWorkspaceAccess } from "@/app/lib/auth/access";
 import { ensureAgentSession } from "@/app/lib/bridge/session";
 import { agentError, parseLease, readAgentBody } from "../lease";
 import { jsonResponse, errorResponse } from "@/app/lib/workspace/api-helpers";
@@ -17,7 +17,7 @@ type Context = { params: Promise<{ workspaceId: string }> };
 
 export async function POST(_request: Request, { params }: Context) {
   const { workspaceId } = await params;
-  const auth = await requireOwnedWorkspace(workspaceId, _request);
+  const auth = await requireWorkspaceAccess(workspaceId, _request);
   if (!auth.ok) return auth.response;
   const lease = parseLease(await readAgentBody(_request));
   if (!lease) return errorResponse(400, "INVALID_AGENT_LEASE", "请提供有效的页面租约。", { messageKey: "agent.invalidLease" });

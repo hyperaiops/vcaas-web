@@ -2,11 +2,11 @@ import { cookies } from "next/headers";
 import { subscribe } from "@/app/lib/bridge/session";
 import { isClientId } from "../lease";
 import { errorResponse } from "@/app/lib/workspace/api-helpers";
-import { requireOwnedWorkspace } from "@/app/lib/auth/access";
+import { requireWorkspaceAccess } from "@/app/lib/auth/access";
 import { SESSION_COOKIE } from "@/app/lib/auth/config";
 import { guardedEventStream } from "@/app/lib/auth/event-stream";
 import { sessionUser } from "@/app/lib/auth/store";
-import { getOwnedWorkspace } from "@/app/lib/db";
+import { getAccessibleWorkspace } from "@/app/lib/db";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,14 +14,14 @@ type Context = { params: Promise<{ workspaceId: string }> };
 
 export async function GET(request: Request, { params }: Context) {
   const { workspaceId } = await params;
-  const auth = await requireOwnedWorkspace(workspaceId, request);
+  const auth = await requireWorkspaceAccess(workspaceId, request);
   if (!auth.ok) return auth.response;
   const clientId = new URL(request.url).searchParams.get("clientId");
   if (!isClientId(clientId)) return errorResponse(400, "INVALID_AGENT_LEASE", "请提供有效的页面租约。", { messageKey: "agent.invalidLease" });
   const token = (await cookies()).get(SESSION_COOKIE)!.value;
   const authorized = async () => {
     const user = await sessionUser(token);
-    return user?.id === auth.user.id && !!(await getOwnedWorkspace(workspaceId, auth.user.id));
+    return user?.id === auth.user.id && !!(await getAccessibleWorkspace(workspaceId, auth.user.id));
   };
   let subscribed = false;
   const stream = guardedEventStream(request.signal, authorized, (send, onRelease) => {

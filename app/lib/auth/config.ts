@@ -6,9 +6,19 @@ function isLocalHttpDebug(origin: URL): boolean {
     ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname);
 }
 
+// Asymmetric algorithms only: never accept HS* (shared secret) or "none".
+const SIGNING_ALGORITHMS = new Set(["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]);
+
+// Logto organization scopes add `organizations` and `organization_roles`
+// ("<orgId>:<role>") to the ID token, and organization names to userinfo.
+export const AUTH_SCOPES = "openid profile email urn:logto:scope:organizations urn:logto:scope:organization_roles";
+
 export function authConfig() {
   const origin = new URL(process.env.AUTH_ORIGIN ?? "https://vibe-coding.host");
-  const issuer = new URL(process.env.AUTH_ISSUER ?? "https://vibe-coding-host.authing.cn/oidc");
+  if (!process.env.AUTH_ISSUER || !process.env.AUTH_CLIENT_ID) {
+    throw new Error("AUTH_ISSUER and AUTH_CLIENT_ID are required.");
+  }
+  const issuer = new URL(process.env.AUTH_ISSUER);
   if ((origin.protocol !== "https:" && !isLocalHttpDebug(origin)) || issuer.protocol !== "https:") {
     throw new Error("认证需要 HTTPS；仅在开发模式或显式开启 AUTH_ALLOW_HTTP_LOCALHOST 时允许 localhost HTTP 调试。");
   }
@@ -17,13 +27,19 @@ export function authConfig() {
   if (!secret || !encryptionKey || !/^[a-f0-9]{64}$/i.test(encryptionKey)) {
     throw new Error("AUTH_CLIENT_SECRET and a 32-byte hex AUTH_SESSION_KEY are required.");
   }
+  // Logto signs with ES384 by default; RS256 after rotating to RSA keys.
+  const idTokenAlgorithm = process.env.AUTH_ID_TOKEN_SIGNING_ALG ?? "ES384";
+  if (!SIGNING_ALGORITHMS.has(idTokenAlgorithm)) {
+    throw new Error("AUTH_ID_TOKEN_SIGNING_ALG must be an asymmetric JWS algorithm such as ES384 or RS256.");
+  }
   return {
     origin: origin.origin,
     issuer: issuer.href,
-    clientId: process.env.AUTH_CLIENT_ID ?? "6aae0a13969a9131274d7e08",
+    clientId: process.env.AUTH_CLIENT_ID,
     secret,
     encryptionKey: Buffer.from(encryptionKey, "hex"),
     callback: new URL("/auth/callback", origin).href,
+    idTokenAlgorithm,
   };
 }
 

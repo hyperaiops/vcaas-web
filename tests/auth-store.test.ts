@@ -15,6 +15,7 @@ process.env.AUTH_CLIENT_SECRET = "test-secret";
 process.env.AUTH_SESSION_KEY = "12".repeat(32);
 process.env.AUTH_ORIGIN = "https://example.test";
 process.env.AUTH_ISSUER = "https://issuer.example.test";
+process.env.AUTH_CLIENT_ID = "test-client-id";
 const tokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
 
 after(async () => {
@@ -64,8 +65,8 @@ test("sessions retain user identity, encrypt ID tokens and revoke once", async (
   assert.equal(BigInt(expiry[0].expiresAt), BigInt(first.expiresAt));
 
   const second = await createSession("subject", "Renamed", "id-token-two", Math.floor(Date.now() / 1000) + 3600);
-  assert.deepEqual(await sessionUser(second.token), { id: firstUser?.id, name: "Renamed" });
-  assert.deepEqual(await sessionUser(first.token), { id: firstUser?.id, name: "Renamed" });
+  assert.deepEqual(await sessionUser(second.token), { id: firstUser?.id, name: "Renamed", activeOrgId: null });
+  assert.deepEqual(await sessionUser(first.token), { id: firstUser?.id, name: "Renamed", activeOrgId: null });
   process.env.AUTH_ISSUER = "https://another-issuer.example.test";
   try {
     assert.equal(await sessionUser(first.token), null);

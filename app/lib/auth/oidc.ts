@@ -8,7 +8,7 @@ export function oidcClient() {
     const config = authConfig();
     configuration = oidc.discovery(new URL(config.issuer), config.clientId, {
       client_secret: config.secret,
-      id_token_signed_response_alg: "RS256",
+      id_token_signed_response_alg: config.idTokenAlgorithm,
     }, oidc.ClientSecretPost(config.secret), {
       algorithm: "oidc",
       timeout: 15,

@@ -1,5 +1,5 @@
 // Release only this page's lease; the session manager shuts down the last lease.
-import { requireOwnedWorkspace } from "@/app/lib/auth/access";
+import { requireWorkspaceAccess } from "@/app/lib/auth/access";
 import { releaseAgentLease } from "@/app/lib/bridge/session";
 import { jsonResponse, errorResponse } from "@/app/lib/workspace/api-helpers";
 import { agentError, parseLease, readAgentBody } from "../lease";
@@ -10,7 +10,7 @@ type Context = { params: Promise<{ workspaceId: string }> };
 
 export async function POST(request: Request, { params }: Context) {
   const { workspaceId } = await params;
-  const auth = await requireOwnedWorkspace(workspaceId, request);
+  const auth = await requireWorkspaceAccess(workspaceId, request);
   if (!auth.ok) return auth.response;
   const lease = parseLease(await readAgentBody(request));
   if (!lease) return errorResponse(400, "INVALID_AGENT_LEASE", "请提供有效的页面租约。", { messageKey: "agent.invalidLease" });

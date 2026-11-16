@@ -23,9 +23,9 @@ const API_MESSAGES = {
   "auth.hintTransactionExpired": "本次登录已过期或回调链接已被使用，请从网站首页重新登录。",
   "auth.hintGeneric": "请重新登录。如仍然失败，请仅将下方错误编号提供给管理员，不要发送带授权码的完整地址。",
   "auth.hintStateMismatch": "登录状态不匹配。请关闭旧的登录标签页，在当前浏览器从网站首页重新发起一次登录。请勿重复使用或刷新旧的回调链接。",
-  "auth.hintJwtSignature": "身份令牌签名校验失败。请联系管理员检查应用的 issuer、JWKS 公钥端点及 Authing 签名密钥配置，不要关闭签名校验。",
-  "auth.hintTokenResponse": "Authing 返回的令牌响应缺少有效的必填字段。请联系管理员检查应用的 OIDC 授权码配置和令牌端点。",
-  "auth.hintJwtAlgorithm": "Authing 身份令牌的签名算法与应用配置不一致。预期算法：{expectedAlgorithm}；实际算法：{receivedAlgorithm}。请将 Authing 应用的 ID Token 签名算法设为 RS256，保存后重新登录。系统未跳过签名校验。",
+  "auth.hintJwtSignature": "身份令牌签名校验失败。请联系管理员检查应用的 issuer、JWKS 公钥端点及 Logto 签名密钥配置，不要关闭签名校验。",
+  "auth.hintTokenResponse": "身份提供方返回的令牌响应缺少有效的必填字段。请联系管理员检查 Logto 应用的 OIDC 授权码配置和令牌端点。",
+  "auth.hintJwtAlgorithm": "身份令牌的签名算法与应用配置不一致。预期算法：{expectedAlgorithm}；实际算法：{receivedAlgorithm}。请让 AUTH_ID_TOKEN_SIGNING_ALG 与 Logto 签名密钥类型一致（EC 密钥为 ES384，RSA 密钥为 RS256），然后重新登录。系统未跳过签名校验。",
 
   // --- workspace lifecycle ---
   "workspace.invalidId": "工作区 ID 只能包含小写字母、数字和连字符。",

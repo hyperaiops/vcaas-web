@@ -23,7 +23,13 @@ export type NewWorkspace = {
   name: string;
   rootPath: string;
   ownerId: string;
+  // Logto organization the workspace belongs to; null = the owner's personal space.
+  orgId?: string | null;
 };
+
+// Organization roles (Logto role names) allowed to delete any team workspace.
+// Other members may only delete workspaces they created.
+export const ORG_ADMIN_ROLES = ["owner", "admin"];
 
 let prismaInstance: Promise<PrismaClient> | null = null;
 
@@ -68,7 +74,11 @@ async function migrate(db: PrismaClient): Promise<void> {
     if (!columns.some((column) => column.name === "owner_id")) {
       await tx.$executeRaw`ALTER TABLE workspaces ADD COLUMN owner_id TEXT`;
     }
+    if (!columns.some((column) => column.name === "org_id")) {
+      await tx.$executeRaw`ALTER TABLE workspaces ADD COLUMN org_id TEXT`;
+    }
     await tx.$executeRaw`CREATE INDEX IF NOT EXISTS workspaces_owner ON workspaces(owner_id)`;
+    await tx.$executeRaw`CREATE INDEX IF NOT EXISTS workspaces_org ON workspaces(org_id)`;
     await tx.$executeRaw`CREATE TABLE IF NOT EXISTS workspace_ids (id TEXT PRIMARY KEY)`;
     await tx.$executeRaw`INSERT OR IGNORE INTO workspace_ids SELECT id FROM workspaces`;
     await tx.$executeRaw`CREATE TABLE IF NOT EXISTS auth_users (
@@ -83,6 +93,14 @@ async function migrate(db: PrismaClient): Promise<void> {
       token_hash TEXT PRIMARY KEY, state TEXT NOT NULL, nonce TEXT NOT NULL,
       verifier TEXT NOT NULL, return_to TEXT NOT NULL, expires_at INTEGER NOT NULL
     )`;
+    const sessionColumns = await tx.$queryRaw<{ name: string }[]>`PRAGMA table_info(auth_sessions)`;
+    if (!sessionColumns.some((column) => column.name === "active_org_id")) {
+      await tx.$executeRaw`ALTER TABLE auth_sessions ADD COLUMN active_org_id TEXT`;
+    }
+    await tx.$executeRaw`CREATE TABLE IF NOT EXISTS auth_memberships (
+      user_id TEXT NOT NULL REFERENCES auth_users(id), org_id TEXT NOT NULL,
+      org_name TEXT NOT NULL, roles TEXT NOT NULL, PRIMARY KEY (user_id, org_id)
+    )`;
   });
 }
 
@@ -93,12 +111,47 @@ const workspaceFields = {
   createdAt: true,
   updatedAt: true,
   revision: true,
+  ownerId: true,
+  orgId: true,
 } as const;
 
-export async function listWorkspaces(ownerId: string): Promise<WorkspaceRow[]> {
-  return (await getPrisma()).workspace.findMany({
-    where: { ownerId }, select: workspaceFields, orderBy: { createdAt: "asc" },
+type Membership = { orgId: string; roles: string[] };
+
+async function memberships(db: PrismaClient, userId: string): Promise<Membership[]> {
+  const rows = await db.authMembership.findMany({ where: { userId }, select: { orgId: true, roles: true } });
+  return rows.map((row) => {
+    let roles: unknown;
+    try { roles = JSON.parse(row.roles); } catch { roles = []; }
+    return { orgId: row.orgId, roles: Array.isArray(roles) ? roles.filter((r): r is string => typeof r === "string") : [] };
   });
+}
+
+// A user can reach a workspace when it is in their personal space, or when it
+// belongs to an organization they are currently a member of.
+function accessibleWhere(userId: string, orgIds: string[]): Prisma.WorkspaceWhereInput {
+  return { OR: [{ orgId: null, ownerId: userId }, { orgId: { in: orgIds } }] };
+}
+
+// Personal workspaces: the owner. Team workspaces: the creator while still a
+// member, or any member holding an organization admin role.
+function canManage(row: Pick<WorkspaceRow, "ownerId" | "orgId">, userId: string, member: Membership[]): boolean {
+  if (row.orgId === null) return row.ownerId === userId;
+  const membership = member.find((m) => m.orgId === row.orgId);
+  if (!membership) return false;
+  return row.ownerId === userId || membership.roles.some((role) => ORG_ADMIN_ROLES.includes(role));
+}
+
+// orgId null lists the user's personal space; otherwise the team's workspaces,
+// and only while the user is a member of that team.
+export async function listWorkspaces(userId: string, orgId: string | null = null): Promise<(WorkspaceRow & { canDelete: boolean })[]> {
+  const db = await getPrisma();
+  const member = await memberships(db, userId);
+  if (orgId !== null && !member.some((m) => m.orgId === orgId)) return [];
+  const rows = await db.workspace.findMany({
+    where: orgId === null ? { orgId: null, ownerId: userId } : { orgId },
+    select: workspaceFields, orderBy: { createdAt: "asc" },
+  });
+  return rows.map((row) => ({ ...row, canDelete: canManage(row, userId, member) }));
 }
 
 export async function countWorkspaces(ownerId: string): Promise<number> {
@@ -109,8 +162,16 @@ export async function getWorkspace(id: string): Promise<WorkspaceRow | null> {
   return (await getPrisma()).workspace.findUnique({ where: { id }, select: workspaceFields });
 }
 
-export async function getOwnedWorkspace(id: string, ownerId: string): Promise<WorkspaceRow | null> {
-  return (await getPrisma()).workspace.findFirst({ where: { id, ownerId }, select: workspaceFields });
+export async function getAccessibleWorkspace(id: string, userId: string): Promise<WorkspaceRow | null> {
+  const db = await getPrisma();
+  const orgIds = (await memberships(db, userId)).map((m) => m.orgId);
+  return db.workspace.findFirst({ where: { id, ...accessibleWhere(userId, orgIds) }, select: workspaceFields });
+}
+
+export async function canManageWorkspace(id: string, userId: string): Promise<boolean> {
+  const db = await getPrisma();
+  const row = await db.workspace.findUnique({ where: { id }, select: { ownerId: true, orgId: true } });
+  return !!row && canManage(row, userId, await memberships(db, userId));
 }
 
 export async function getWorkspaceByRoot(rootPath: string): Promise<WorkspaceRow | null> {
@@ -122,7 +183,7 @@ export async function workspaceIdUsed(id: string): Promise<boolean> {
   return !!(await (await getPrisma()).workspaceId.findUnique({ where: { id }, select: { id: true } }));
 }
 
-export async function createWorkspace({ id, name, rootPath, ownerId }: NewWorkspace): Promise<WorkspaceRow> {
+export async function createWorkspace({ id, name, rootPath, ownerId, orgId = null }: NewWorkspace): Promise<WorkspaceRow> {
   const workspaceId = id ?? generateId(name);
   if (!isValidWorkspaceId(workspaceId)) {
     throw new WorkspaceError("INVALID_WORKSPACE_ID", "工作区 ID 只能包含小写字母、数字和连字符。", { messageKey: "workspace.invalidId" });
@@ -139,7 +200,7 @@ export async function createWorkspace({ id, name, rootPath, ownerId }: NewWorksp
     return await db.$transaction(async (tx) => {
       await tx.workspaceId.create({ data: { id: workspaceId } });
       return tx.workspace.create({
-        data: { id: workspaceId, name, rootPath, createdAt: now, updatedAt: now, revision: null, ownerId },
+        data: { id: workspaceId, name, rootPath, createdAt: now, updatedAt: now, revision: null, ownerId, orgId },
         select: workspaceFields,
       });
     });
@@ -151,14 +212,18 @@ export async function createWorkspace({ id, name, rootPath, ownerId }: NewWorksp
   }
 }
 
-export async function updateWorkspaceRevision(id: string, revision: string, ownerId: string): Promise<void> {
-  await (await getPrisma()).workspace.updateMany({
-    where: { id, ownerId }, data: { revision, updatedAt: new Date().toISOString() },
+export async function updateWorkspaceRevision(id: string, revision: string, userId: string): Promise<void> {
+  const db = await getPrisma();
+  const orgIds = (await memberships(db, userId)).map((m) => m.orgId);
+  await db.workspace.updateMany({
+    where: { id, ...accessibleWhere(userId, orgIds) }, data: { revision, updatedAt: new Date().toISOString() },
   });
 }
 
-export async function deleteWorkspace(id: string, ownerId: string): Promise<boolean> {
-  const result = await (await getPrisma()).workspace.deleteMany({ where: { id, ownerId } });
+// Deletes only when the user may manage the workspace (see canManage).
+export async function deleteWorkspace(id: string, userId: string): Promise<boolean> {
+  if (!(await canManageWorkspace(id, userId))) return false;
+  const result = await (await getPrisma()).workspace.deleteMany({ where: { id } });
   return result.count > 0;
 }
 

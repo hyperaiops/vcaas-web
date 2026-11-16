@@ -1,4 +1,4 @@
-import { requireUser, requireOwnedWorkspace } from "@/app/lib/auth/access";
+import { requireUser, requireWorkspaceAccess } from "@/app/lib/auth/access";
 import { errorResponse } from "@/app/lib/workspace/api-helpers";
 
 export const runtime = "nodejs";
@@ -17,7 +17,7 @@ export async function POST(request: Request) {
   } catch {
     return errorResponse(400, "WORKSPACE_REQUIRED", "必须提供 workspaceId。", { messageKey: "request.workspaceIdRequired" });
   }
-  const access = await requireOwnedWorkspace(workspaceId, request);
+  const access = await requireWorkspaceAccess(workspaceId, request);
   if (!access.ok) return access.response;
   return errorResponse(410, "LEGACY_CHAT_DISABLED", "请使用工作区智能助手的消息和事件接口。", { messageKey: "request.legacyChatDisabled" });
 }

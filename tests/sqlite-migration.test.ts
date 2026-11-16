@@ -80,8 +80,11 @@ async function runScenario(scenario: Scenario, file: string): Promise<void> {
     try {
       const columns = raw.prepare("PRAGMA table_info(workspaces)").all() as { name: string }[];
       assert.ok(columns.some((column) => column.name === "owner_id"));
+      assert.ok(columns.some((column) => column.name === "org_id"));
+      const sessionColumns = raw.prepare("PRAGMA table_info(auth_sessions)").all() as { name: string }[];
+      assert.ok(sessionColumns.some((column) => column.name === "active_org_id"));
       const tables = raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[];
-      for (const name of ["workspaces", "workspace_ids", "auth_users", "auth_sessions", "auth_transactions"]) {
+      for (const name of ["workspaces", "workspace_ids", "auth_users", "auth_sessions", "auth_transactions", "auth_memberships"]) {
         assert.ok(tables.some((table) => table.name === name), `missing ${name}`);
       }
     } finally {
@@ -95,15 +98,15 @@ async function runScenario(scenario: Scenario, file: string): Promise<void> {
       const old = {
         id: "old-workspace", name: "Old", rootPath: "/old/root",
         createdAt: "2022-02-03T04:05:06.007Z", updatedAt: "2023-03-04T05:06:07.008Z",
-        revision: "old-revision",
+        revision: "old-revision", ownerId: scenario === "current" ? "existing-owner" : null, orgId: null,
       };
       assert.deepEqual(await db.getWorkspace("old-workspace"), old);
       assert.deepEqual(await db.getWorkspaceByRoot("/old/root"), old);
       assert.equal(await db.workspaceIdUsed("old-workspace"), true);
-      assert.deepEqual(await db.getOwnedWorkspace("old-workspace", "existing-owner"), scenario === "current" ? old : null);
-      assert.deepEqual(await db.listWorkspaces("existing-owner"), scenario === "current" ? [old] : []);
+      assert.deepEqual(await db.getAccessibleWorkspace("old-workspace", "existing-owner"), scenario === "current" ? old : null);
+      assert.deepEqual(await db.listWorkspaces("existing-owner"), scenario === "current" ? [{ ...old, canDelete: true }] : []);
       if (scenario === "current") assert.equal(await db.workspaceIdUsed("deleted-workspace"), true);
-      assert.deepEqual(await auth.sessionUser(activeToken), { id: "existing-user", name: "Existing User" });
+      assert.deepEqual(await auth.sessionUser(activeToken), { id: "existing-user", name: "Existing User", activeOrgId: null });
       assert.equal(await auth.sessionUser(expiredToken), null);
       assert.deepEqual(await auth.consumeLogin(existingLogin), {
         state: "old-state", nonce: "old-nonce", verifier: "old-verifier", returnTo: "/old",
@@ -111,8 +114,8 @@ async function runScenario(scenario: Scenario, file: string): Promise<void> {
       assert.equal(await auth.consumeLogin(existingLogin), null);
       assert.equal(await auth.consumeLogin(expiredLogin), null);
       const additional = await auth.createSession("subject", "Updated User", "additional-id-token", Math.floor(Date.now() / 1000) + 3600);
-      assert.deepEqual(await auth.sessionUser(additional.token), { id: "existing-user", name: "Updated User" });
-      assert.deepEqual(await auth.sessionUser(activeToken), { id: "existing-user", name: "Updated User" });
+      assert.deepEqual(await auth.sessionUser(additional.token), { id: "existing-user", name: "Updated User", activeOrgId: null });
+      assert.deepEqual(await auth.sessionUser(activeToken), { id: "existing-user", name: "Updated User", activeOrgId: null });
       assert.equal(await auth.revokeSession(additional.token), "additional-id-token");
       assert.equal(await auth.revokeSession(activeToken), activeIdToken);
       assert.equal(await auth.sessionUser(activeToken), null);
@@ -127,9 +130,9 @@ async function runScenario(scenario: Scenario, file: string): Promise<void> {
     assert.ok(Number.isFinite(Date.parse(created.createdAt)));
     assert.equal(created.updatedAt, created.createdAt);
     assert.deepEqual(await db.getWorkspace("new-workspace"), created);
-    assert.deepEqual(await db.getOwnedWorkspace("new-workspace", "owner-a"), created);
-    assert.equal(await db.getOwnedWorkspace("new-workspace", "owner-b"), null);
-    assert.deepEqual(await db.listWorkspaces("owner-a"), [created]);
+    assert.deepEqual(await db.getAccessibleWorkspace("new-workspace", "owner-a"), created);
+    assert.equal(await db.getAccessibleWorkspace("new-workspace", "owner-b"), null);
+    assert.deepEqual(await db.listWorkspaces("owner-a"), [{ ...created, canDelete: true }]);
     assert.deepEqual(await db.listWorkspaces("owner-b"), []);
 
     await db.updateWorkspaceRevision("new-workspace", "unauthorized", "owner-b");
@@ -199,14 +202,14 @@ async function verifyRestart(scenario: Scenario): Promise<void> {
   try {
     assert.equal(await db.workspaceIdUsed("new-workspace"), true);
     assert.equal(await db.getWorkspace("new-workspace"), null);
-    assert.ok(await db.getOwnedWorkspace("race-id", "owner-a"));
+    assert.ok(await db.getAccessibleWorkspace("race-id", "owner-a"));
     if (scenario !== "fresh") {
       assert.equal((await db.getWorkspace("old-workspace"))?.revision, "old-revision");
       assert.equal(await db.workspaceIdUsed("old-workspace"), true);
     }
     if (scenario === "current") {
       assert.equal(await db.workspaceIdUsed("deleted-workspace"), true);
-      assert.equal((await db.getOwnedWorkspace("old-workspace", "existing-owner"))?.name, "Old");
+      assert.equal((await db.getAccessibleWorkspace("old-workspace", "existing-owner"))?.name, "Old");
     }
   } finally {
     await prisma.$disconnect();
@@ -243,6 +246,7 @@ if (process.env.SQLITE_MIGRATION_TEST_CHILD === "1") {
               DATABASE_URL: `file:${path.join(temp, "unexpected.db")}`,
               AUTH_ORIGIN: "https://app.example.test",
               AUTH_ISSUER: issuer,
+              AUTH_CLIENT_ID: "test-client-id",
               AUTH_CLIENT_SECRET: "test-client-secret",
               AUTH_SESSION_KEY: sessionKey,
             },
