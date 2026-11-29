@@ -18,6 +18,7 @@
 
 import "server-only";
 import * as k8s from "@kubernetes/client-node";
+import { createHash } from "node:crypto";
 import { getWorkspace } from "@/app/lib/db";
 import { isValidWorkspaceId } from "@/app/lib/workspace/types";
 
@@ -34,9 +35,21 @@ const LITELLM_API_KEY = process.env.PI_LITELLM_API_KEY ?? "";
 const LITELLM_BASE_URL = process.env.PI_LITELLM_BASE_URL ?? "";
 const LITELLM_MODEL = process.env.PI_LITELLM_MODEL ?? "gpt-4.1";
 const ALLOWED_ORIGIN = process.env.PI_BRIDGE_ALLOWED_ORIGIN ?? "";
+// Capacity for the per-workspace Longhorn PVC the operator provisions. Empty
+// means "omit workspace.storage" so the operator default (1Gi for new claims)
+// applies. Existing claims only expand, never shrink.
+const WORKSPACE_STORAGE = process.env.PI_WORKSPACE_STORAGE ?? "";
 
 const READY_POLL_INTERVAL_MS = 1000;
 const READY_TIMEOUT_MS = Number(process.env.PI_READY_TIMEOUT_MS ?? "300000"); // 5 min: agent pod startup can take a while.
+
+// Local-dev override: when set, both the agent RPC WebSocket and the file
+// endpoints use this base instead of the in-cluster ClusterIP Service. Point it
+// at a `kubectl port-forward svc/<piworker-service> 8080:8080` so a locally-run
+// Next.js can reach a PiWorker running in the cluster,
+// e.g. PI_BRIDGE_URL_OVERRIDE=ws://localhost:8080. Path suffix (/v1/rpc) is
+// appended by the consumers; the scheme may be ws:// or http://.
+const BRIDGE_URL_OVERRIDE = process.env.PI_BRIDGE_URL_OVERRIDE ?? "";
 
 export type AgentHandle = {
   endpoint: string; // selected ws:// Service or public wss:// endpoint
@@ -155,7 +168,12 @@ export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal):
   }
   const token = await readSecret(core, ref.name, ref.key || "token");
   signal?.throwIfAborted();
-  return { endpoint: endpoint!, token };
+  // Local dev: swap the ClusterIP endpoint for a port-forwarded bridge so the
+  // locally-run server can reach the cluster-hosted PiWorker.
+  const finalEndpoint = BRIDGE_URL_OVERRIDE
+    ? `${BRIDGE_URL_OVERRIDE.replace(/\/+$/, "")}/v1/rpc`
+    : endpoint!;
+  return { endpoint: finalEndpoint, token };
 }
 
 /** Delete the workspace's PiWorker (idempotent). The operator garbage-collects
@@ -198,6 +216,9 @@ async function createPiWorker(custom: k8s.CustomObjectsApi, workspaceId: string)
     },
     auth: { allowedOrigins: ALLOWED_ORIGIN ? [ALLOWED_ORIGIN] : [] },
   };
+  if (WORKSPACE_STORAGE) {
+    spec.workspace = { storage: WORKSPACE_STORAGE };
+  }
   const body = {
     apiVersion: `${GROUP}/${VERSION}`,
     kind: "PiWorker",
@@ -216,8 +237,122 @@ async function createPiWorker(custom: k8s.CustomObjectsApi, workspaceId: string)
   }
 }
 
-async function safeGet(custom: k8s.CustomObjectsApi, workspaceId: string): Promise<PiWorker | null> {
+// --- workspace file access via the bridge -------------------------------------
+//
+// The web IDE holds no workspace volume of its own; the single source of truth
+// is the agent's Longhorn PVC, served read-mostly by the bridge over the same
+// ClusterIP Service the agent RPC uses. These helpers call the bridge file
+// endpoints (/v1/tree, /v1/files, /v1/file/write, /v1/template) with the
+// workspace's bearer token.
+
+export type TreeEntry = { path: string; size: number; hash: string; dir?: boolean };
+export type FileContent = { path: string; encoding: "utf-8" | "base64"; contents: string };
+
+// bridgeBase converts the ws(s):// RPC endpoint into the http(s) base URL the
+// file endpoints share. In-cluster this is `ws://<svc>.<ns>.svc:8080`, so the
+// only change is the scheme.
+function bridgeBase(handle: AgentHandle): string {
+  return handle.endpoint.replace(/^ws/, "http").replace(/\/v1\/rpc$/, "");
+}
+
+async function bridgeFetch(handle: AgentHandle, path: string, init: RequestInit = {}): Promise<Response> {
+  const url = `${bridgeBase(handle)}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(handle.token)}`;
+  const res = await fetch(url, {
+    ...init,
+    headers: { Authorization: `Bearer ${handle.token}`, ...(init.headers ?? {}) },
+  });
+  return res;
+}
+
+async function bridgeError(res: Response, fallback: string): Promise<never> {
+  let msg = fallback;
   try {
+    const body = (await res.json()) as { error?: { message?: string } };
+    if (body?.error?.message) msg = body.error.message;
+  } catch { /* keep fallback */ }
+  throw new K8sClientError("K8S", msg);
+}
+
+/** List the workspace recursively (metadata only, no contents). */
+export async function fetchTreeEntries(handle: AgentHandle): Promise<TreeEntry[]> {
+  const res = await bridgeFetch(handle, "/v1/tree");
+  if (!res.ok) await bridgeError(res, "无法读取工作区文件树。");
+  const body = (await res.json()) as { entries?: TreeEntry[] };
+  return body.entries ?? [];
+}
+
+/** Batch-read file contents by workspace-relative paths. */
+export async function fetchFileContents(handle: AgentHandle, paths: string[]): Promise<FileContent[]> {
+  if (paths.length === 0) return [];
+  const res = await bridgeFetch(handle, `/v1/files?paths=${encodeURIComponent(paths.join(","))}`);
+  if (!res.ok) await bridgeError(res, "无法读取文件。");
+  const body = (await res.json()) as { files?: FileContent[] };
+  return body.files ?? [];
+}
+
+/** Controlled single-file write (editor saves, chat attachments). */
+export async function writeWorkspaceFile(handle: AgentHandle, path: string, data: Buffer): Promise<void> {
+  const utf8 = data.toString("utf8");
+  const isUtf8 = Buffer.from(utf8, "utf8").equals(data);
+  const res = await bridgeFetch(handle, "/v1/file/write", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      path,
+      encoding: isUtf8 ? "utf-8" : "base64",
+      contents: isUtf8 ? utf8 : data.toString("base64"),
+    }),
+  });
+  if (!res.ok) await bridgeError(res, "无法写入文件。");
+}
+
+/** Initialise an empty workspace from a tar.gz scaffold. */
+export async function uploadTemplate(handle: AgentHandle, tarball: Buffer): Promise<void> {
+  const res = await bridgeFetch(handle, "/v1/template", {
+    method: "POST",
+    headers: { "Content-Type": "application/gzip" },
+    body: new Uint8Array(tarball),
+  });
+  if (!res.ok) await bridgeError(res, "无法初始化工作区模板。");
+}
+
+// --- Longhorn volume usage ---------------------------------------------------
+//
+// The workspace's real disk usage lives on the agent pod's Longhorn PVC. The
+// operator names the backing Longhorn volume after the PiWorker CR:
+//   "pww-" + sha256(workspaceId).hex.slice(0, 56)
+// (mirrors the operator's workspaceClaimName derivation). Read
+// status.actualSize from the longhorn.io/v1beta2 Volume CR.
+
+const LONGHORN_GROUP = "longhorn.io";
+const LONGHORN_VERSION = "v1beta2";
+const LONGHORN_PLURAL = "volumes";
+const LONGHORN_NAMESPACE = process.env.LONGHORN_NAMESPACE ?? "longhorn-system";
+
+export function longhornWorkspaceVolumeName(workspaceId: string): string {
+  const digest = createHash("sha256").update(workspaceId).digest("hex");
+  return `pww-${digest.slice(0, 56)}`;
+}
+
+/** Actual bytes used by the workspace's Longhorn volume, or null when the
+ * volume (or its size) is not yet reported — the UI shows "unknown". */
+export async function longhornWorkspaceUsage(workspaceId: string): Promise<number | null> {
+  const { custom } = apis();
+  try {
+    const res = await custom.getNamespacedCustomObject(
+      LONGHORN_GROUP, LONGHORN_VERSION, LONGHORN_NAMESPACE, LONGHORN_PLURAL,
+      longhornWorkspaceVolumeName(workspaceId),
+    );
+    const status = (res.body as { status?: { actualSize?: string | number } }).status;
+    const size = Number(status?.actualSize);
+    return Number.isFinite(size) && size >= 0 ? size : null;
+  } catch (err) {
+    if (isNotFound(err)) return null;
+    throw err;
+  }
+}
+
+async function safeGet(custom: k8s.CustomObjectsApi, workspaceId: string): Promise<PiWorker | null> {  try {
     const res = await custom.getNamespacedCustomObject(GROUP, VERSION, NAMESPACE, PLURAL, workspaceId);
     return res.body as PiWorker;
   } catch (err) {

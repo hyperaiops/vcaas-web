@@ -30,7 +30,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends openssl \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd --gid 10001 app && useradd --uid 10001 --gid app --create-home app \
-    && mkdir -p /app/.data/db /app/.data/workspaces /app/.data/snapshots \
+    && mkdir -p /app/.data/workspaces /app/.data/snapshots \
     && chown -R app:app /app
 COPY --from=build --chown=app:app /app/.next/standalone ./
 COPY --from=build --chown=app:app /app/.next/static ./.next/static

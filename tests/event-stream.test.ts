@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { guardedEventStream } from "../app/lib/auth/event-stream";
-import { LocalPiTransport } from "../app/lib/bridge/local";
 import { ensureAgentSession, releaseAgentLease, subscribe } from "../app/lib/bridge/session";
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -129,29 +128,15 @@ test("unknown, aborted and synchronously released subscriptions close safely", a
   assert.equal(unsubscribed, 1);
 });
 
-test("lease release notifies active subscribers immediately and safely", async (t) => {
-  const previousMode = process.env.PI_RUNTIME_MODE;
-  process.env.PI_RUNTIME_MODE = "local";
-  t.after(() => {
-    if (previousMode === undefined) delete process.env.PI_RUNTIME_MODE;
-    else process.env.PI_RUNTIME_MODE = previousMode;
-  });
-  let onMessage: (frame: string) => void = () => {};
-  const fake = {
-    cwd: "/tmp",
-    onMessage(callback: typeof onMessage) { onMessage = callback; },
-    onStderr() {}, onClose() {},
-    send(frame: string) {
-      const request = JSON.parse(frame);
-      queueMicrotask(() => onMessage(JSON.stringify({ type: "response", id: request.id, command: request.type, success: true, data: { model: {}, sessionId: "session" } })));
-    },
-    recentSession: async () => null,
-    terminate: async () => {},
-  } as unknown as LocalPiTransport;
-  t.mock.method(LocalPiTransport, "spawn", async () => fake);
+test("lease release notifies active subscribers immediately and safely", async () => {
+  // ensureAgentSession connects to the workspace PiWorker, which is
+  // unavailable in tests: it fails and retries on an unref'd backoff timer,
+  // so the lease stays registered while connect keeps pending. That is all
+  // this test needs — it only exercises subscribe/release bookkeeping.
   const id = randomUUID(), lease = { clientId: randomUUID(), issuedAt: Date.now() };
   assert.equal(subscribe(id, lease.clientId, () => {}), null);
-  await ensureAgentSession(id, lease);
+  void ensureAgentSession(id, lease).catch(() => {});
+  await tick();
   let snapshots = 0, releases = 0;
   const unsubscribed = subscribe(id, lease.clientId, () => { snapshots++; }, () => { throw new Error("ignore"); });
   const active = subscribe(id, lease.clientId, () => { snapshots++; }, () => { releases++; });

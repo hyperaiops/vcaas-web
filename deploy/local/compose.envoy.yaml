@@ -23,3 +23,28 @@ services:
         read_only: true
         bind:
           create_host_path: false
+
+  # Local MySQL 8.0 for the app database (replaces the SQLite workspaces.db).
+  # DATABASE_URL for the app:
+  #   mysql://webcontainer:webcontainer@127.0.0.1:3306/webcontainer
+  mysql:
+    image: mysql:8.0
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootdev}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-webcontainer}
+      MYSQL_USER: ${MYSQL_USER:-webcontainer}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-webcontainer}
+    ports:
+      - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p$${MYSQL_ROOT_PASSWORD}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 30s
+
+volumes:
+  mysql-data:

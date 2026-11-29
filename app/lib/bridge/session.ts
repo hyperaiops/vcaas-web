@@ -1,17 +1,13 @@
 // Single-process workspace lifecycle. Leases are registered before any agent
 // operation; shutdown fences the generation synchronously, then drains it before
-// teardown. The transport depends on PI_RUNTIME_MODE:
-//   prod  — WebSocket to the workspace PiWorker over the in-cluster Service.
-//   local — spawned local `pi --mode rpc` process (development only).
+// teardown. The agent always runs as the workspace's PiWorker, reached over a
+// WebSocket to its Service.
 import "server-only";
 import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import { ensurePiWorker, deletePiWorker } from "@/app/lib/bridge/k8s";
-import { LocalPiTransport } from "@/app/lib/bridge/local";
-import { runtimeMode, BridgeLifecycleError } from "@/app/lib/bridge/runtime";
-import { projectHistory, projectTranscript, transcriptLeaf } from "@/app/lib/bridge/transcript";
+import { BridgeLifecycleError } from "@/app/lib/bridge/runtime";
 import { activityDetail, activityInput, activityName, limitActivityDetails, type Activity, type ActivityInput } from "@/app/lib/bridge/activity";
-import type { LocalSession } from "@/app/lib/bridge/local-sessions";
 
 export { BridgeLifecycleError };
 
@@ -23,9 +19,7 @@ const CONNECT_MS = Number(process.env.PI_WS_CONNECT_TIMEOUT_MS ?? "180000");
 export type AgentConnect = { endpoint: string; token: string };
 export type AgentLease = { clientId: string; issuedAt: number };
 
-type Transport =
-  | { kind: "ws"; socket: WebSocket }
-  | { kind: "local"; pi: LocalPiTransport };
+type Transport = { kind: "ws"; socket: WebSocket };
 
 type Subscriber = { send: (frame: string) => void; onRelease?: () => void };
 type Lease = { issuedAt: number; released: boolean; expires: number; subscribers: Set<Subscriber>; timer?: ReturnType<typeof setTimeout> };
@@ -35,8 +29,7 @@ type Turn = {
   activityIds: Map<string, string>; detailPending: Set<string>; detailAttempts: Map<string, string>;
   detailQueued: Map<string, { input: ActivityInput; signature: string; transport: Transport | null }>;
   detailCandidates: Map<string, Pick<Activity, "detail" | "metrics">>;
-  sessionId?: string; anchor?: string | null; endAnchor?: string | null;
-  finalizing: boolean; endCaptured: boolean; activityOverflow: boolean; truncated: boolean; sent: boolean; accepted: boolean; started: boolean; settled: boolean;
+  activityOverflow: boolean; truncated: boolean; sent: boolean; accepted: boolean; started: boolean; settled: boolean;
   cancelRequested: boolean; aborted: boolean; failed: boolean; pendingAborts: Set<string>; epoch: number; abortEpoch: number;
   timer?: ReturnType<typeof setTimeout>;
 };
@@ -44,7 +37,7 @@ type PendingRpc = { command: string; resolve: (data: unknown) => void; reject: (
 type Generation = {
   controller: AbortController; connecting: Promise<AgentConnect> | null; transport: Transport | null;
   handle: AgentConnect | null; busy: boolean; turn: Turn | null; sequence: number;
-  revision: string; revisionReason: "initial" | "session" | "transport"; activeSessionId: string | null; switching: boolean; switchUncertain: boolean; restoreCandidate: LocalSession | null;
+  revision: string; revisionReason: "initial" | "session" | "transport"; switching: boolean; switchUncertain: boolean;
   cancelled: Map<string, number>; completed: Map<string, Turn>; recent: Map<string, number>;
   pendingRpc: Map<string, PendingRpc>;
 };
@@ -104,14 +97,11 @@ function release(w: Workspace, l: Lease) {
 }
 function teardownTransport(t: Transport | null): Promise<void> {
   if (!t) return Promise.resolve();
-  if (t.kind === "ws") {
-    t.socket.close();
-    return Promise.resolve();
-  }
-  return t.pi.terminate();
+  t.socket.close();
+  return Promise.resolve();
 }
 async function teardown(id: string): Promise<void> {
-  if (runtimeMode() === "prod") await deletePiWorker(id);
+  await deletePiWorker(id);
 }
 function shutdown(id: string, w: Workspace): Promise<void> {
   if (w.cleanup) return w.cleanup;
@@ -145,7 +135,6 @@ function shutdown(id: string, w: Workspace): Promise<void> {
 }
 export async function ensureAgentSession(id: string, input: AgentLease): Promise<AgentConnect> {
   validate(input);
-  runtimeMode(); // fail fast on invalid/forbidden configuration, before any state changes
   const w = workspace(id);
   let l = w.leases.get(input.clientId);
   if (l?.released || w.fenced) error(410, "LEASE_RELEASED", "Lease was released");
@@ -168,7 +157,7 @@ export async function ensureAgentSession(id: string, input: AgentLease): Promise
   }
   live(w, input.clientId);
   if (w.dirty) { release(w, l); error(503, "CLEANUP_PENDING", "Agent cleanup must succeed before starting"); }
-  if (!w.generation) w.generation = { controller: new AbortController(), connecting: null, transport: null, handle: null, busy: false, turn: null, sequence: 0, revision: randomUUID(), revisionReason: "initial", activeSessionId: null, switching: false, switchUncertain: false, restoreCandidate: null, cancelled: new Map(), completed: new Map(), recent: new Map(), pendingRpc: new Map() };
+  if (!w.generation) w.generation = { controller: new AbortController(), connecting: null, transport: null, handle: null, busy: false, turn: null, sequence: 0, revision: randomUUID(), revisionReason: "initial", switching: false, switchUncertain: false, cancelled: new Map(), completed: new Map(), recent: new Map(), pendingRpc: new Map() };
   try {
     const handle = await connect(id, w, w.generation);
     live(w, input.clientId);
@@ -251,21 +240,6 @@ function rememberTurn(g: Generation, t: Turn) {
 }
 function finishTurn(w: Workspace, g: Generation, t: Turn) {
   if (g.turn !== t || !g.busy || !t.settled || t.pendingAborts.size) return;
-  if (runtimeMode() === "local" && t.sent && t.anchor !== undefined && t.sessionId === g.activeSessionId && !t.endCaptured) {
-    if (!t.finalizing) {
-      t.finalizing = true;
-      void Promise.resolve().then(() => requestLocalRpc(g, "get_entries", undefined, "end"))
-        .then((entries) => { if (current(w, g) && g.turn === t) t.endAnchor = transcriptLeaf(entries); })
-        .catch(() => {})
-        .finally(() => {
-          if (!current(w, g) || g.turn !== t) return;
-          t.finalizing = false;
-          t.endCaptured = true;
-          finishTurn(w, g, t);
-        });
-    }
-    return;
-  }
   clearTurnTimer(t);
   t.phase = t.aborted ? "stopped" : t.failed ? "failed" : "done";
   t.activities = t.activities.map((activity) => activity.status === "running" ? { ...activity, status: "unknown" as const } : activity);
@@ -276,14 +250,9 @@ function finishTurn(w: Workspace, g: Generation, t: Turn) {
 function sendFrame(w: Workspace, g: Generation, t: Turn, value: object) {
   const transport = g.transport;
   if (!transport) throw new BridgeLifecycleError(503, "AGENT_CLOSED", "Agent is not connected");
-  const frame = JSON.stringify(value);
-  if (transport.kind === "ws") {
-    transport.socket.send(frame, err => {
-      if (err && current(w, g) && g.transport === transport && g.turn === t) markUncertain(w, g, t);
-    });
-  } else {
-    transport.pi.send(frame);
-  }
+  transport.socket.send(JSON.stringify(value), err => {
+    if (err && current(w, g) && g.transport === transport && g.turn === t) markUncertain(w, g, t);
+  });
 }
 function requestAbort(w: Workspace, g: Generation, t: Turn) {
   if (!g.busy || g.turn !== t || t.settled || t.pendingAborts.size || !(t.accepted || t.started)) return;
@@ -302,17 +271,16 @@ function newTurn(clientId: string, turnId: string): Turn {
   return {
     id: turnId, clientId, promptId: `req-${randomUUID()}`, phase: "running", text: "", activities: [],
     activityIds: new Map(), detailPending: new Set(), detailAttempts: new Map(), detailQueued: new Map(), detailCandidates: new Map(),
-    finalizing: false, endCaptured: false, activityOverflow: false, truncated: false, sent: false, accepted: false, started: false, settled: false,
+    activityOverflow: false, truncated: false, sent: false, accepted: false, started: false, settled: false,
     cancelRequested: false, aborted: false, failed: false, pendingAborts: new Set(), epoch: 0, abortEpoch: 0,
   };
 }
-export async function sendPrompt(id: string, clientId: string, message: string, turnId: string = randomUUID(), revision?: string): Promise<void> {
+export async function sendPrompt(id: string, clientId: string, message: string, turnId: string = randomUUID(), _revision?: string): Promise<void> {
   const w = workspaces.get(id);
   if (!w) error(410, "LEASE_RELEASED", "Unknown lease");
   live(w, clientId);
   const g = w.generation;
   if (!g) error(410, "LEASE_RELEASED", "Agent was released");
-  if (runtimeMode() === "local" && revision !== g.revision) error(409, "SESSION_CHANGED", "Agent session changed");
   if (g.turn?.id === turnId && g.turn.clientId === clientId) return;
   const recentKey = `${clientId}:${turnId}`;
   const recentExpiry = g.recent.get(recentKey);
@@ -335,26 +303,11 @@ export async function sendPrompt(id: string, clientId: string, message: string, 
   try {
     await connect(id, w, g);
     live(w, clientId); check(w, g);
-    if (runtimeMode() === "local" && revision !== g.revision) error(409, "SESSION_CHANGED", "Agent session changed");
     if (g.turn !== t || !g.busy) return;
     if (t.cancelRequested) {
       t.aborted = true; t.settled = true;
       finishTurn(w, g, t);
       return;
-    }
-    if (runtimeMode() === "local") {
-      if (!g.activeSessionId) error(503, "AGENT_CLOSED", "Agent session is unavailable");
-      t.sessionId = g.activeSessionId;
-      const entries = await requestLocalRpc(g, "get_entries", undefined, "anchor");
-      live(w, clientId); check(w, g);
-      if (revision !== g.revision) error(409, "SESSION_CHANGED", "Agent session changed");
-      if (g.turn !== t || !g.busy) return;
-      if (t.cancelRequested) {
-        t.aborted = true; t.settled = true;
-        finishTurn(w, g, t);
-        return;
-      }
-      t.anchor = transcriptLeaf(entries);
     }
     t.sent = true;
     sendFrame(w, g, t, { id: t.promptId, type: "prompt", message });
@@ -367,13 +320,12 @@ export async function sendPrompt(id: string, clientId: string, message: string, 
     throw err;
   }
 }
-export async function cancelTurn(id: string, clientId: string, turnId: string, revision?: string): Promise<void> {
+export async function cancelTurn(id: string, clientId: string, turnId: string, _revision?: string): Promise<void> {
   const w = workspaces.get(id);
   if (!w) error(410, "LEASE_RELEASED", "Unknown lease");
   live(w, clientId);
   const g = w.generation;
   if (!g) error(410, "LEASE_RELEASED", "Agent was released");
-  if (runtimeMode() === "local" && revision !== g.revision) error(409, "SESSION_CHANGED", "Agent session changed");
   if (g.switching || g.switchUncertain) error(409, "AGENT_BUSY", "Agent session is changing");
   const t = g.turn;
   if (!t || t.id !== turnId) {
@@ -406,131 +358,28 @@ function rejectPendingRpc(g: Generation) {
   g.pendingRpc.clear();
 }
 
-function requestLocalRpc(g: Generation, command: "get_state" | "get_entries" | "new_session" | "switch_session", sessionPath?: string, prefix = "rpc"): Promise<unknown> {
-  const transport = g.transport;
-  if (!transport || transport.kind !== "local") error(503, "AGENT_CLOSED", "Local agent is not connected.");
-  if (g.pendingRpc.size >= 32) error(503, "AGENT_CAPACITY", "Too many session requests.");
-  const id = `${prefix}-${randomUUID()}`;
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      g.pendingRpc.delete(id);
-      reject(new BridgeLifecycleError(503, "AGENT_TIMEOUT", "Agent session request timed out."));
-    }, command === "get_state" ? 30_000 : 15_000);
-    timer.unref?.();
-    g.pendingRpc.set(id, { command, resolve, reject, timer });
-    try {
-      transport.pi.send(JSON.stringify({ id, type: command, ...(sessionPath ? { sessionPath } : {}) }));
-    } catch {
-      clearTimeout(timer);
-      g.pendingRpc.delete(id);
-      reject(new BridgeLifecycleError(503, "AGENT_CLOSED", "Agent connection closed."));
-    }
-  });
-}
-
 export async function getCurrentTranscript(id: string, clientId: string) {
   const w = workspaces.get(id);
   if (!w) error(410, "LEASE_RELEASED", "Unknown lease");
   live(w, clientId);
   const g = w.generation;
   if (!g) error(410, "LEASE_RELEASED", "Agent was released");
-  if (runtimeMode() !== "local") return { apiVersion: "v1", supported: false as const };
-  if (g.busy) error(409, "AGENT_BUSY", "Agent is already processing a request");
-  const sequence = g.sequence;
-  const transport = g.transport;
-  if (!transport || transport.kind !== "local") error(503, "AGENT_CLOSED", "Local agent is not connected.");
-  const data = await requestLocalRpc(g, "get_entries");
-  const candidate = g.restoreCandidate;
-  const canRestore = candidate ? await transport.pi.canRestore(candidate) : false;
-  const completed = g.completed.get(clientId);
-  const statuses = new Map([...(completed?.activityIds ?? [])].map(([sourceId, id]) =>
-    [sourceId, completed?.activities.find((activity) => activity.id === id)?.status ?? "unknown"] as const));
-  const details = new Map<string, NonNullable<Activity["detail"]>>();
-  const metrics = new Map<string, NonNullable<Activity["metrics"]>>();
-  const omitted = new Set<string>();
-  for (const [sourceId, id] of completed?.activityIds ?? []) {
-    const activity = completed?.activities.find((item) => item.id === id);
-    if (activity?.detail) details.set(sourceId, activity.detail);
-    if (activity?.metrics) metrics.set(sourceId, activity.metrics);
-    if (activity?.detailTruncated) omitted.add(sourceId);
-  }
-  const canReconcile = completed !== undefined && completed.endCaptured && completed.endAnchor !== undefined &&
-    completed.sessionId === g.activeSessionId && completed.detailPending.size === 0 && completed.detailQueued.size === 0;
-  const sourceIds = canReconcile ? new Set(statuses.keys()) : new Set<string>();
-  const history = await projectHistory(data, transport.pi.cwd, sourceIds, canReconcile ? completed?.anchor : undefined,
-    canReconcile && completed ? { statuses, details, metrics, omitted, text: completed.text } : undefined, canReconcile ? completed?.endAnchor : undefined);
-  live(w, clientId);
-  check(w, g);
-  if (g.transport !== transport) error(503, "AGENT_CLOSED", "Agent connection changed while loading");
-  if (g.busy || g.sequence !== sequence) error(409, "AGENT_BUSY", "Agent session changed while loading");
-  return { apiVersion: "v1", supported: true as const, sequence, revision: g.revision, canRestore,
-    restoreNeedsMigration: canRestore && candidate?.version !== 3, messages: history.messages,
-    activityTruncated: history.activityTruncated, ...(history.matched && completed ? { reconciledTurnId: completed.id, reconciledIndex: history.matchedIndex } : {}) };
+  // Transcript projection was local-mode only (it read the pi process's
+  // session entries over the local RPC). The PiWorker WebSocket does not
+  // expose it, so history restore is unsupported.
+  return { apiVersion: "v1", supported: false as const };
 }
 
-export async function changeAgentSession(id: string, clientId: string, revision: string, action: "new" | "restore", confirmMigration = false) {
+export async function changeAgentSession(id: string, clientId: string, revision: string, action: "new" | "restore", _confirmMigration = false) {
   const w = workspaces.get(id);
   if (!w) error(410, "LEASE_RELEASED", "Unknown lease");
   live(w, clientId);
   const g = w.generation;
   if (!g) error(410, "LEASE_RELEASED", "Agent was released");
-  const transport = g.transport;
-  if (runtimeMode() !== "local" || !transport || transport.kind !== "local") error(501, "SESSION_UNSUPPORTED", "Session switching is unavailable");
-  if (revision !== g.revision) error(409, "SESSION_CHANGED", "Agent session changed");
-  if (g.busy || g.switchUncertain) error(409, "AGENT_BUSY", "Agent is already processing a request");
-
-  g.busy = true;
-  g.switching = true;
-  g.revision = randomUUID();
-  g.revisionReason = "session";
-  publishSnapshot(w, g);
-  let sent = false;
-  try {
-    const state = await requestLocalRpc(g, "get_state") as { sessionFile?: unknown; messageCount?: unknown };
-    check(w, g); live(w, clientId);
-    const entries = await requestLocalRpc(g, "get_entries");
-    check(w, g); live(w, clientId);
-    const persisted = await transport.pi.isPersisted(state?.sessionFile);
-    check(w, g); live(w, clientId);
-    if (!persisted && ((typeof state?.messageCount === "number" && state.messageCount > 0) ||
-        projectTranscript(entries).some((message) => message.role === "user"))) {
-      error(409, "SESSION_NOT_SAVED", "Current session has unpersisted messages");
-    }
-    const candidate = action === "new" ? await transport.pi.recentSession() : g.restoreCandidate;
-    check(w, g); live(w, clientId);
-    if (action === "restore") {
-      if (!candidate || !(await transport.pi.canRestore(candidate))) error(409, "SESSION_EXPIRED", "No recent session is available");
-      check(w, g); live(w, clientId);
-      if (candidate.version < 3 && !confirmMigration) error(409, "SESSION_MIGRATION_REQUIRED", "Old session requires confirmation");
-    }
-    sent = true;
-    const result = await requestLocalRpc(g, action === "new" ? "new_session" : "switch_session", action === "restore" ? candidate!.file : undefined) as { cancelled?: unknown };
-    check(w, g); live(w, clientId);
-    if (typeof result?.cancelled !== "boolean") throw new Error("Invalid session response");
-    if (!result.cancelled) {
-      const nextState = await requestLocalRpc(g, "get_state") as { sessionId?: unknown };
-      check(w, g); live(w, clientId);
-      if (typeof nextState?.sessionId !== "string" || !nextState.sessionId || nextState.sessionId.length > 200) throw new Error("Invalid session state");
-      g.activeSessionId = nextState.sessionId;
-      g.restoreCandidate = action === "new" && candidate ? await transport.pi.refreshSession(candidate) : null;
-      check(w, g); live(w, clientId);
-      g.turn = null;
-      g.completed.clear();
-    }
-    return { apiVersion: "v1", cancelled: result.cancelled };
-  } catch (err) {
-    if (current(w, g) && sent) {
-      g.switchUncertain = true;
-      throw new BridgeLifecycleError(503, "AGENT_STATE_UNKNOWN", "Session state is unknown");
-    }
-    throw err;
-  } finally {
-    if (current(w, g)) {
-      g.switching = false;
-      if (!g.switchUncertain) g.busy = false;
-      publishSnapshot(w, g);
-    }
-  }
+  // Session switching was local-mode only (new_session / switch_session RPCs
+  // against the locally spawned pi process); the PiWorker bridge has no
+  // equivalent.
+  error(501, "SESSION_UNSUPPORTED", "Session switching is unavailable");
 }
 
 export function subscribe(id: string, clientId: string, onFrame: (frame: string) => void, onRelease?: () => void): (() => void) | null {
@@ -554,32 +403,26 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 function isConnected(g: Generation): boolean {
   if (!g.handle || !g.transport) return false;
-  return g.transport.kind === "ws" ? g.transport.socket.readyState === WebSocket.OPEN : true;
+  return g.transport.socket.readyState === WebSocket.OPEN;
 }
 function connect(id: string, w: Workspace, g: Generation): Promise<AgentConnect> {
   check(w, g);
   if (g.connecting) return g.connecting;
   if (isConnected(g)) return Promise.resolve(g.handle!);
   const task = (async () => {
-    const mode = runtimeMode();
     const deadline = Date.now() + CONNECT_MS;
     let attempt = 0;
     while (true) {
       check(w, g);
       try {
-        if (mode === "prod") {
-          const handle = await ensurePiWorker(id, g.controller.signal);
-          check(w, g);
-          await openWebSocket(id, w, g, handle);
-          check(w, g); g.handle = handle;
-          return handle;
-        }
-        const handle = await openLocal(id, w, g);
+        const handle = await ensurePiWorker(id, g.controller.signal);
+        check(w, g);
+        await openWebSocket(id, w, g, handle);
         check(w, g); g.handle = handle;
         return handle;
       } catch (err) {
         check(w, g);
-        if (mode === "local" || Date.now() >= deadline) throw err;
+        if (Date.now() >= deadline) throw err;
         await pause(Math.min(500 * 2 ** attempt++, 8000), g.controller.signal);
       }
     }
@@ -600,9 +443,8 @@ function updateActivityDetail(w: Workspace, g: Generation, t: Turn, sourceId: st
   if (t.detailPending.has(sourceId)) { t.detailQueued.set(sourceId, request); return; }
 
   const resolve = (item: typeof request) => {
-    const cwd = item.transport?.kind === "local" ? item.transport.pi.cwd : undefined;
     t.detailPending.add(sourceId);
-    void activityDetail(activity.name, item.input, cwd).then((detail) => {
+    void activityDetail(activity.name, item.input).then((detail) => {
       if (!current(w, g) || g.transport !== item.transport || g.switching || g.switchUncertain ||
           t.detailAttempts.get(sourceId) !== item.signature || (g.turn !== t && g.completed.get(t.clientId) !== t)) return;
       t.detailCandidates.set(activity.id, { ...(detail ? { detail } : {}), ...(item.input.metrics ? { metrics: item.input.metrics } : {}) });
@@ -734,55 +576,6 @@ function deliver(w: Workspace, g: Generation, frame: string): void {
     if (!previous || previous.status !== activity.status) publishTurn(w, g, t, { kind: "activity", activity });
     if (event.type !== "tool_execution_end") updateActivityDetail(w, g, t, toolCallId, activity, event.args);
   }
-}
-
-async function openLocal(id: string, w: Workspace, g: Generation): Promise<AgentConnect> {
-  const pi = await LocalPiTransport.spawn(id, g.controller.signal);
-  const transport: Transport = { kind: "local", pi };
-  g.transport = transport;
-  pi.onMessage(frame => { if (current(w, g) && g.transport === transport) deliver(w, g, frame); });
-  let reportedStderr = false;
-  pi.onStderr(() => {
-    if (!reportedStderr) { reportedStderr = true; console.error(`[agent:${id}] Local Pi reported a diagnostic; details are hidden.`); }
-  });
-  pi.onClose(() => {
-    if (!current(w, g) || g.transport !== transport) return;
-    g.transport = null;
-    rejectPendingRpc(g);
-    g.revision = randomUUID();
-    g.revisionReason = "transport";
-    if (g.switching) { g.switching = false; g.switchUncertain = true; g.busy = true; }
-    else if (g.busy && g.turn) markUncertain(w, g, g.turn);
-    else if (!g.busy) { g.busy = true; g.switching = true; }
-    publishSnapshot(w, g);
-    if ([...w.leases.values()].some(l => !l.released && l.subscribers.size)) {
-      void Promise.resolve().then(() => { if (current(w, g)) return connect(id, w, g); }).catch(() => {});
-    }
-  });
-  try {
-    const state = await requestLocalRpc(g, "get_state") as { sessionFile?: unknown; sessionId?: unknown; model?: unknown };
-    check(w, g);
-    if (g.transport !== transport) throw new Error("Agent connection closed");
-    if (!state?.model || typeof state.model !== "object" || typeof state.sessionId !== "string" || !state.sessionId || state.sessionId.length > 200) throw new Error("Agent state unavailable");
-    const active = typeof state.sessionFile === "string" ? state.sessionFile : null;
-    const candidate = await pi.recentSession(active);
-    check(w, g);
-    if (g.transport !== transport) throw new Error("Agent connection closed");
-    const changed = g.activeSessionId !== null && g.activeSessionId !== state.sessionId;
-    g.activeSessionId = state.sessionId;
-    g.restoreCandidate = candidate;
-    if (changed) { g.revision = randomUUID(); g.revisionReason = "session"; }
-    if (g.switching && !g.switchUncertain) {
-      g.switching = false;
-      g.busy = false;
-      publishSnapshot(w, g);
-    } else if (changed) publishSnapshot(w, g);
-  } catch {
-    if (g.transport === transport) g.transport = null;
-    await pi.terminate();
-    error(503, "AGENT_START_FAILED", "Local agent failed to start.");
-  }
-  return { endpoint: "local:pi", token: "" };
 }
 
 function openWebSocket(id: string, w: Workspace, g: Generation, handle: AgentConnect): Promise<void> {

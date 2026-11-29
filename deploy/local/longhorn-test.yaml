@@ -1,0 +1,65 @@
+# Local Longhorn storage smoke test. NOT applied to the shared cluster by the
+# release pipeline — apply manually, verify, then delete.
+#
+#   kubectl apply -f deploy/local/longhorn-test.yaml
+#   kubectl -n default wait --for=condition=ready pod -l app=longhorn-test --timeout=120s
+#   kubectl -n default exec deploy/longhorn-test -- sh -c 'df -h /data; dd if=/dev/zero of=/data/fill bs=1M count=200 oflag=direct; sync; df -h /data; ls -lh /data'
+#   # cleanup:
+#   kubectl delete -f deploy/local/longhorn-test.yaml
+#
+# The PVC explicitly uses the `longhorn` StorageClass (both local-path and
+# longhorn are marked default in this cluster, so an unspecified class is
+# ambiguous).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: longhorn-test
+  namespace: default
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: longhorn
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: longhorn-test
+  namespace: default
+  labels:
+    app: longhorn-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: longhorn-test
+  template:
+    metadata:
+      labels:
+        app: longhorn-test
+    spec:
+      # Let the non-root container (uid 101) write to the PVC: without fsGroup the
+      # freshly-formatted ext4 root dir is root-owned and read-only to the app.
+      securityContext:
+        fsGroup: 101
+        fsGroupChangePolicy: OnRootMismatch
+      containers:
+        - name: test
+          image: ccr.ccs.tencentyun.com/vcaas/nginx-unprivileged:1.27-bookworm
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: longhorn-test

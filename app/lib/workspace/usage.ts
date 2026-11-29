@@ -1,11 +1,11 @@
 import "server-only";
-import fs from "node:fs/promises";
-import path from "node:path";
 
-// Env-configurable user quotas (see .env.local / deploy manifests):
-//   MAX_WORKSPACES_PER_USER    - max projects one account may create (default 3)
-//   WORKSPACE_MAX_AGENT_BYTES  - per-project disk ceiling; over it the agent
-//                                refuses new prompts (default 2 GiB)
+// Per-user project-count quota. Disk size is NOT enforced here — the hard limit
+// is the Longhorn PVC capacity the PiWorker operator provisions per workspace
+// (PI_WORKSPACE_STORAGE); the PVC fills up and writes fail with ENOSPC.
+//   MAX_WORKSPACES_PER_USER - max projects one account may create (default 3)
+//   WORKSPACE_MAX_AGENT_BYTES - display-only ceiling shown next to the Longhorn
+//                                actualSize; not enforced (default 2 GiB)
 const DEFAULT_MAX_WORKSPACES = 3;
 const DEFAULT_MAX_AGENT_BYTES = 2 * 1024 * 1024 * 1024;
 
@@ -23,32 +23,6 @@ export function getUserQuotas(): { maxWorkspaces: number; maxAgentBytes: number 
     maxWorkspaces: positiveInt("MAX_WORKSPACES_PER_USER", DEFAULT_MAX_WORKSPACES),
     maxAgentBytes: positiveInt("WORKSPACE_MAX_AGENT_BYTES", DEFAULT_MAX_AGENT_BYTES),
   };
-}
-
-// Node-native recursive walk (no `du` dependency — macOS du lacks `-sb`, and a
-// subprocess per request is harder to bound). Sums st_size of regular files,
-// which matches what users perceive as "project size"; directories/symlinks
-// contribute nothing. A typical workspace is a few thousand files, so a walk
-// completes in tens of milliseconds.
-export async function workspaceDiskUsage(rootPath: string): Promise<number> {
-  let total = 0;
-  async function visit(dir: string): Promise<void> {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    await Promise.all(entries.map(async (entry) => {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) return visit(full);
-      if (!entry.isFile()) return; // skip symlinks, sockets, etc.
-      const stat = await fs.stat(full).catch(() => null);
-      if (stat) total += stat.size;
-    }));
-  }
-  try {
-    await visit(rootPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
-    throw error;
-  }
-  return total;
 }
 
 export function formatBytes(bytes: number): string {

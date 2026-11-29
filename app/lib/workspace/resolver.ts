@@ -1,9 +1,12 @@
 // Shared resolver for the per-workspace GET endpoints (manifest, tree,
-// snapshot). Builds the tree for the workspace, updates the stored revision,
-// and returns it — or an error Response if the workspace doesn't exist or
-// its files can't be represented.
+// snapshot). Builds the tree from the PiWorker bridge's file endpoints (the
+// workspace lives on the agent pod's Longhorn PVC — this app holds no volume),
+// updates the stored revision, and returns it — or an error Response if the
+// workspace doesn't exist or its files can't be represented.
 
-import { buildTree, WorkspaceTreeError, type BuiltTree } from "./builder";
+import { WorkspaceTreeError, type BuiltTree } from "./builder";
+import { buildRemoteTree } from "./remote-builder";
+import { ensurePiWorker, fetchTreeEntries } from "../bridge/k8s";
 import { updateWorkspaceRevision } from "../db";
 import { requireOwnedWorkspace } from "../auth/access";
 import { errorResponse } from "./api-helpers";
@@ -21,7 +24,9 @@ export async function resolveWorkspaceTree(
   if (!auth.ok) return auth;
   const { workspace } = auth;
   try {
-    const tree = await buildTree(workspace.rootPath, limits);
+    const handle = await ensurePiWorker(workspace.id);
+    const entries = await fetchTreeEntries(handle);
+    const tree = await buildRemoteTree(handle, entries, limits);
     if (workspace.revision !== tree.revision) {
       await updateWorkspaceRevision(workspace.id, tree.revision, auth.user.id);
     }

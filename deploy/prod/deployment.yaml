@@ -1,6 +1,7 @@
 # Apply in the existing agents namespace after pushing the application image.
-# Required Secret webcontainer-env must contain PI_LITELLM_BASE_URL and
-# PI_LITELLM_API_KEY, AUTH_CLIENT_SECRET and AUTH_SESSION_KEY (32-byte hex).
+# Required Secret webcontainer-env must contain DATABASE_URL (MySQL 8.0),
+# PI_LITELLM_BASE_URL and PI_LITELLM_API_KEY, AUTH_CLIENT_SECRET and
+# AUTH_SESSION_KEY (32-byte hex).
 # Never commit real credentials to this file.
 apiVersion: v1
 kind: ServiceAccount
@@ -23,6 +24,31 @@ rules:
     resources: [secrets]
     verbs: [get]
 ---
+# Read Longhorn volume actualSize for the per-workspace disk-usage display.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: webcontainer-longhorn
+  namespace: longhorn-system
+rules:
+  - apiGroups: [longhorn.io]
+    resources: [volumes]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: webcontainer-longhorn
+  namespace: longhorn-system
+subjects:
+  - kind: ServiceAccount
+    name: webcontainer
+    namespace: agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: webcontainer-longhorn
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
@@ -37,18 +63,6 @@ roleRef:
   kind: Role
   name: webcontainer
 ---
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: webcontainer-db
-  namespace: agents
-spec:
-  accessModes: [ReadWriteOnce]
-  storageClassName: local-path
-  resources:
-    requests:
-      storage: 1Gi
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -58,7 +72,7 @@ metadata:
     app.kubernetes.io/name: webcontainer
 spec:
   replicas: 1
-  # SQLite and the in-memory RPC sessions require one application instance.
+  # In-memory RPC sessions pin each workspace's agent to one application instance.
   strategy:
     type: Recreate
   selector:
@@ -122,10 +136,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            - name: WORKSPACE_FILES_ROOT
-              value: /app/.data/workspaces
-            - name: WORKSPACE_DB_PATH
-              value: /app/.data/db/workspaces.db
+            # MySQL 8.0 connection string; schema applied via Prisma Migrate.
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: webcontainer-env
+                  key: DATABASE_URL
             - name: SNAPSHOT_DIRECTORY
               value: /app/.data/snapshots
             - name: TEMPLATE_DIR
@@ -142,12 +158,10 @@ spec:
               value: "3"
             - name: WORKSPACE_MAX_AGENT_BYTES
               value: "2147483648"
-            # Reserved for the separate PVC/subPath integration.
-            - name: PI_WORKSPACE_PVC_NAME
-              value: my-agent-workspace-500mi
-            # prod: agent RPC connects to the PiWorker ClusterIP Service.
-            - name: PI_RUNTIME_MODE
-              value: prod
+            # Per-workspace Longhorn PVC capacity provisioned by the PiWorker operator.
+            # Omit to use the operator default (1Gi); existing claims only expand.
+            - name: PI_WORKSPACE_STORAGE
+              value: "2Gi"
             - name: PI_LITELLM_MODEL
               value: qwen3.8-flash
             - name: PI_READY_TIMEOUT_MS
@@ -158,10 +172,6 @@ spec:
             - secretRef:
                 name: webcontainer-env
           volumeMounts:
-            - name: workspaces
-              mountPath: /app/.data/workspaces
-            - name: database
-              mountPath: /app/.data/db
             - name: snapshots
               mountPath: /app/.data/snapshots
           startupProbe:
@@ -188,13 +198,6 @@ spec:
               cpu: "2"
               memory: 2Gi
       volumes:
-        # Existing NFS PVC; do not replace or recreate it.
-        - name: workspaces
-          persistentVolumeClaim:
-            claimName: my-agent-workspace-500mi
-        - name: database
-          persistentVolumeClaim:
-            claimName: webcontainer-db
         - name: snapshots
           emptyDir: {}
 ---

@@ -26,8 +26,6 @@ export async function saveLogin(transaction: LoginTransaction): Promise<string> 
   const db = await getPrisma();
   await db.authTransaction.deleteMany({ where: { expiresAt: { lte: BigInt(Date.now()) } } });
   const token = randomToken();
-  // Legacy SQLite columns are declared INTEGER. Prisma's native SQLite engine
-  // decodes returned INTEGER values as 32-bit even when the model uses BigInt.
   // Do not return the millisecond timestamp from this write.
   await db.authTransaction.create({
     data: { tokenHash: hash(token), ...transaction, expiresAt: BigInt(Date.now() + 600_000) },
@@ -38,15 +36,20 @@ export async function saveLogin(transaction: LoginTransaction): Promise<string> 
 
 export async function consumeLogin(token: string): Promise<LoginTransaction | null> {
   const db = await getPrisma();
-  // Deleting and returning in one statement guarantees that only one callback can consume the token.
-  // Return the integer as text so even an out-of-range 64-bit timestamp is compared without precision loss.
-  const rows = await db.$queryRaw<{ state: string; nonce: string; verifier: string; return_to: string; expires_at: string }[]>`
-    DELETE FROM auth_transactions WHERE token_hash = ${hash(token)}
-    RETURNING state, nonce, verifier, return_to, CAST(expires_at AS TEXT) AS expires_at
-  `;
-  const row = rows[0];
-  if (!row || BigInt(row.expires_at) <= BigInt(Date.now())) return null;
-  return { state: row.state, nonce: row.nonce, verifier: row.verifier, returnTo: row.return_to };
+  // MySQL has no DELETE ... RETURNING: lock the row, read it, then delete it in
+  // one transaction so only one callback can consume the token. expires_at is a
+  // native BIGINT, so Prisma decodes it as BigInt without precision loss.
+  return db.$transaction(async (tx) => {
+    const rows = await tx.$queryRaw<{ state: string; nonce: string; verifier: string; return_to: string; expires_at: bigint }[]>`
+      SELECT state, nonce, verifier, return_to, expires_at
+      FROM auth_transactions WHERE token_hash = ${hash(token)} FOR UPDATE
+    `;
+    const row = rows[0];
+    if (!row) return null;
+    await tx.$executeRaw`DELETE FROM auth_transactions WHERE token_hash = ${hash(token)}`;
+    if (row.expires_at <= BigInt(Date.now())) return null;
+    return { state: row.state, nonce: row.nonce, verifier: row.verifier, returnTo: row.return_to };
+  });
 }
 
 export async function createSession(subject: string, name: string, idToken: string, tokenExpiry: number): Promise<{ token: string; expiresAt: number }> {
@@ -85,10 +88,14 @@ export async function sessionUser(token: string): Promise<User | null> {
 
 export async function revokeSession(token: string): Promise<string | null> {
   const db = await getPrisma();
-  const rows = await db.$queryRaw<{ id_token: string }[]>`
-    DELETE FROM auth_sessions WHERE token_hash = ${hash(token)} RETURNING id_token
-  `;
-  const row = rows[0];
-  if (!row) return null;
-  try { return decrypt(row.id_token); } catch { return null; }
+  // Lock-then-delete in one transaction: only one caller revokes the session.
+  return db.$transaction(async (tx) => {
+    const rows = await tx.$queryRaw<{ id_token: string }[]>`
+      SELECT id_token FROM auth_sessions WHERE token_hash = ${hash(token)} FOR UPDATE
+    `;
+    const row = rows[0];
+    if (!row) return null;
+    await tx.$executeRaw`DELETE FROM auth_sessions WHERE token_hash = ${hash(token)}`;
+    try { return decrypt(row.id_token); } catch { return null; }
+  });
 }

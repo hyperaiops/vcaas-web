@@ -5,6 +5,8 @@ import dynamic from "next/dynamic";
 import { authenticatedFetch } from "@/app/lib/auth/client";
 import { useMessages } from "@/app/lib/i18n/context";
 import type { Messages } from "@/app/lib/i18n/messages";
+import { toFileSystemTree } from "@/app/lib/webcontainer-tree";
+import type { TreeResponse } from "@/app/lib/workspace/types";
 import type { WebContainer, WebContainerProcess } from "@webcontainer/api";
 import IconTooltip from "./IconTooltip";
 
@@ -189,30 +191,17 @@ export default function WebContainerPreview({ workspaceId: workspaceIdProp }: Pr
       return process;
     };
 
-    async function fetchSnapshot(url: string): Promise<Response> {
-      const response = await authenticatedFetch(url, { signal: controller.signal, cache: "no-store" });
-      if (response.status === 404) {
-        // No cached snapshot yet — trigger generation, then retry once.
-        const gen = await authenticatedFetch(url, { method: "POST", signal: controller.signal });
-        if (!gen.ok) {
-          throw new Error(`snapshot generation failed (${gen.status})`);
-        }
-        return gen;
-      }
-      if (!response.ok) {
-        throw new Error(`snapshot load failed (${response.status})`);
-      }
-      return response;
-    }
-
     async function mountWorkspace(wc: WebContainer): Promise<void> {
-      const url = `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/snapshot`;
-      const response = await fetchSnapshot(url);
-      if (cancelled) return;
-      if (response.headers.get("x-webcontainer-snapshot-format") !== "webcontainer-snapshot-v1") {
-        throw new Error("unsupported webcontainer snapshot format");
+      // Tree-only mount: the workspace files come from the agent's Longhorn PVC
+      // via the bridge, served as a JSON tree. No snapshot generation/caching.
+      const url = `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tree`;
+      const response = await authenticatedFetch(url, { signal: controller.signal, cache: "no-store" });
+      if (!response.ok) {
+        throw new Error(`workspace tree load failed (${response.status})`);
       }
-      await wc.mount(new Uint8Array(await response.arrayBuffer()));
+      const tree = (await response.json()) as TreeResponse;
+      if (cancelled) return;
+      await wc.mount(toFileSystemTree(tree.root));
     }
 
     async function boot() {
@@ -333,7 +322,7 @@ export default function WebContainerPreview({ workspaceId: workspaceIdProp }: Pr
         if (cancelled) return;
 
         setStatus("loading");
-        writer?.(pvRef.current.termLoadingSnapshot);
+        writer?.(pvRef.current.termLoadingTree);
         await mountWorkspace(container);
         if (cancelled) return;
 

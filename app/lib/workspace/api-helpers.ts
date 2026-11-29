@@ -29,8 +29,3 @@ export type ErrorLocalization = {
 export function errorResponse(status: number, code: string, message: string, localization?: ErrorLocalization): Response {
   return jsonResponse({ error: { code, message, ...(localization ?? {}) } }, status);
 }
-
-export const SNAPSHOT_HEADERS = {
-  contentType: "application/vnd.webcontainer.snapshot",
-  format: "webcontainer-snapshot-v1",
-};

@@ -7,9 +7,9 @@ import { spawnSync } from "node:child_process";
 // one Secret plus a label that guards against overwriting an unrelated Secret.
 // Adding a new synced Secret is a one-line entry in TARGETS.
 const TARGETS = {
-  // webcontainer app runtime config (OIDC + LiteLLM pointer).
+  // webcontainer app runtime config (MySQL + OIDC + LiteLLM pointer).
   "webcontainer-env": {
-    keys: ["PI_LITELLM_BASE_URL", "PI_LITELLM_API_KEY", "AUTH_CLIENT_SECRET", "AUTH_SESSION_KEY"],
+    keys: ["DATABASE_URL", "PI_LITELLM_BASE_URL", "PI_LITELLM_API_KEY", "AUTH_CLIENT_SECRET", "AUTH_SESSION_KEY"],
     app: "webcontainer",
     validate(env) {
       if (!/^[a-f0-9]{64}$/i.test(env.AUTH_SESSION_KEY)) throw new Error("AUTH_SESSION_KEY 必须是 32 字节密钥对应的 64 位十六进制字符串。");
@@ -17,6 +17,10 @@ const TARGETS = {
         const endpoint = new URL(env.PI_LITELLM_BASE_URL);
         if (!["http:", "https:"].includes(endpoint.protocol)) throw new Error("invalid protocol");
       } catch { throw new Error("PI_LITELLM_BASE_URL 必须是有效的 HTTP 或 HTTPS 地址。"); }
+      try {
+        const database = new URL(env.DATABASE_URL);
+        if (database.protocol !== "mysql:") throw new Error("invalid protocol");
+      } catch { throw new Error("DATABASE_URL 必须是有效的 MySQL 连接串（mysql://user:pass@host:3306/dbname）。"); }
     },
   },
   // nginx llm-proxy: client key PiWorker presents + upstream 百炼 key.

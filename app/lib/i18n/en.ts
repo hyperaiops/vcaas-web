@@ -310,18 +310,15 @@ export const enUS: Messages = {
       `The dev server exited with code ${params.code}. Check the terminal output below.`,
     errorDevServerState: "Dev server status is abnormal; check the terminal output below.",
     errorBootFailed: "WebContainer failed to start; check the terminal output and retry.",
-    errorSnapshotGenerate: (params: { status: string }) =>
-      `Failed to generate the workspace snapshot (${params.status}); please retry later.`,
-    errorSnapshotLoad: (params: { status: string }) =>
-      `Failed to load the workspace snapshot (${params.status}); please retry later.`,
-    errorSnapshotFormat: "The WebContainer snapshot format returned by the server is not supported.",
+    errorTreeLoad: (params: { status: string }) =>
+      `Failed to load the workspace files (${params.status}); please retry later.`,
     errorInstallFailed: "`pnpm install` failed inside the WebContainer.",
     termBooting: "[system] Starting WebContainer…\r\n",
     termPreviewErrorTag: "[preview error]",
     termPreviewStackTag: "[preview stack]",
     termPreviewConsoleTag: (params: { label: string }) => `[preview ${params.label}]`,
     previewLabelErrorLocation: "error location",
-    termLoadingSnapshot: "[system] Loading workspace snapshot (slow on first run)…\r\n",
+    termLoadingTree: "[system] Loading workspace files…\r\n",
     termInstalling: "[system] Installing dependencies (slow on first run)…\r\n",
     termStarting: "[system] Starting dev server…\r\n",
     termOutputLost: "[system] Unable to read process output.\r\n",

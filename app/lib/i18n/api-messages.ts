@@ -87,14 +87,6 @@ const API_MESSAGES = {
   "tree.invalidFileNode": "文件树包含无效的文件节点。",
   "tree.invalidBase64": "文件树包含无效的 base64 内容。",
 
-  // --- snapshot ---
-  "snapshot.lookupFailed": "无法检查工作区快照。",
-  "snapshot.notAvailable": "当前工作区暂无可用快照。",
-  "snapshot.tooLarge": "生成的快照超过大小上限。",
-  "snapshot.generationFailed": "无法生成工作区快照。",
-  "snapshot.workspaceChanged": "生成快照期间工作区多次发生变更，请重试。",
-  "snapshot.generationInProgress": "当前正在生成另一个快照，请稍后重试。",
-
   // --- agent bridge ---
   "agent.invalidLease": "请提供有效的页面租约。",
   "agent.invalidTurn": "请提供有效的任务编号。",

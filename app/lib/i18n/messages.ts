@@ -314,18 +314,15 @@ export const zhCN = {
       `开发服务器已退出，退出码为 ${params.code}。请查看下方终端输出。`,
     errorDevServerState: "开发服务器状态异常，请查看下方终端输出。",
     errorBootFailed: "WebContainer 启动失败，请查看终端输出后重试。",
-    errorSnapshotGenerate: (params: { status: string }) =>
-      `生成工作区快照失败（${params.status}），请稍后重试。`,
-    errorSnapshotLoad: (params: { status: string }) =>
-      `加载工作区快照失败（${params.status}），请稍后重试。`,
-    errorSnapshotFormat: "服务器返回的 WebContainer 快照格式不受支持。",
+    errorTreeLoad: (params: { status: string }) =>
+      `加载工作区文件失败（${params.status}），请稍后重试。`,
     errorInstallFailed: "WebContainer 中的 `pnpm install` 执行失败。",
     termBooting: "[系统] 正在启动 WebContainer…\r\n",
     termPreviewErrorTag: "[预览 error]",
     termPreviewStackTag: "[预览堆栈]",
     termPreviewConsoleTag: (params: { label: string }) => `[预览 ${params.label}]`,
     previewLabelErrorLocation: "错误位置",
-    termLoadingSnapshot: "[系统] 正在加载工作区快照（第一次可能较慢）…\r\n",
+    termLoadingTree: "[系统] 正在加载工作区文件…\r\n",
     termInstalling: "[系统] 正在安装依赖（第一次可能较慢）…\r\n",
     termStarting: "[系统] 正在启动开发服务器…\r\n",
     termOutputLost: "[系统] 无法读取进程输出。\r\n",

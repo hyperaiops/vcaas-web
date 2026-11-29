@@ -82,7 +82,7 @@ algorithm in the Authing application. Access tokens and client secrets remain
 server-side; the encrypted ID token is used only as the standard `id_token_hint`
 when redirecting to Authing logout. No tokens are stored in browser localStorage.
 Browser sessions use Secure, HttpOnly, SameSite=Lax cookies. Sessions are
-revocable, persist in SQLite, and expire at the earlier of eight hours or ID-token
+revocable, persist in MySQL, and expire at the earlier of eight hours or ID-token
 expiry. Refresh tokens are not requested; sign in again after expiry.
 
 Configure these exact URLs in Authing:
@@ -155,7 +155,7 @@ local testing. Use a separate browser profile: local and production share an
 origin and therefore cookies, and SSO logout may affect the production session.
 Do not expose the proxy or development server to the network: the local agent can
 execute commands on this host. Workspaces created by the former local administrator
-remain in SQLite but are not automatically assigned to an Authing user.
+remain in the database but are not automatically assigned to an Authing user.
 
 For local HTTP debugging of a production container, `AUTH_ALLOW_HTTP_LOCALHOST`
 is an explicit opt-in; the supplied production deployment leaves it disabled and
@@ -170,26 +170,28 @@ running arbitrary coding commands inside the web server would expose server
 credentials and other users' files. Use per-workspace PiWorker RPC instead.
 Snapshots are served only through authenticated APIs; `/snapshots/*` is blocked.
 
-### SQLite and Prisma
+### MySQL and Prisma
 
-Application metadata and authentication queries use Prisma's SQLite connector
-with the existing database selected by `WORKSPACE_DB_PATH` (default
-`.data/workspaces.db`). Workspace files remain on disk. `pnpm dev` and `pnpm build`
-generate Prisma Client automatically; no `better-sqlite3` package is required.
+Application metadata and authentication queries use Prisma's MySQL connector
+against the MySQL 8.0 database selected by `DATABASE_URL`
+(`mysql://user:pass@host:3306/dbname`). Workspace files live on the per-workspace
+agent volumes, not in the database. `pnpm dev` and `pnpm build` generate Prisma
+Client automatically.
 
-This change retains the existing idempotent startup schema upgrade, including
-legacy ownership and workspace ID initialization. It does not use Prisma Migrate
-or reset the database. Before upgrading an existing installation, stop all writers
-and take a SQLite-consistent backup, including any WAL state. Keep `AUTH_SESSION_KEY`
-unchanged to preserve existing encrypted sessions.
+The schema is managed by Prisma Migrate (`prisma/migrations/`); apply it with
+`npx prisma migrate deploy` before starting the app against a new database. For
+local development, `deploy/local/compose.envoy.yaml` provides a MySQL 8.0
+container matching the default `DATABASE_URL` in `.env.example`. Keep
+`AUTH_SESSION_KEY` unchanged across the migration to preserve existing encrypted
+sessions.
 
 ### Existing project ownership
 
 Migration preserves existing rows and files but leaves historical projects
 unowned and invisible. Never automatically assign them to the first login.
-After the intended owner has logged in, stop the app, back up the SQLite database,
+After the intended owner has logged in, stop the app, back up the MySQL database,
 and assign only explicitly selected projects using the user's verified **issuer
-and subject**, not an email address. For example, in a SQLite administration
+and subject**, not an email address. For example, in a MySQL administration
 session, using bound parameters rather than interpolated user input:
 
 ```sql
@@ -202,8 +204,8 @@ UPDATE workspaces SET owner_id = (
 ```
 
 Review the affected-row count before restarting. Session and ownership tables
-must use the local SQLite PVC, not the NFS workspace PVC. Application ownership
-checks are not a container isolation boundary: PiWorker pods must mount only their
+live in MySQL; the database must not share storage with the workspace volumes.
+Application ownership checks are not a container isolation boundary: PiWorker pods must mount only their
 own workspace and must not receive the web server's credentials or privileged
 Kubernetes permissions. Verify the per-workspace NFS/PVC mount isolation before
 enabling agents for untrusted users; Service RPC transport alone does not provide
@@ -278,8 +280,10 @@ Kubernetes finalizer 和 Pod 正常终止可能使资源稍后才完全消失。
 不替代服务器进程崩溃后的持久资源回收控制器。页面请求中的 clientId 不是认证凭据，
 所有接口仍检查会话、项目归属与变更 Origin。
 
-Run `pnpm test`, `pnpm exec tsc --noEmit`, and `pnpm lint`. Tests use a temporary
-SQLite database and a mock OIDC provider with real RSA signatures; no real client
+Run `pnpm test`, `pnpm exec tsc --noEmit`, and `pnpm lint`. Database-backed tests
+require `DATABASE_URL` pointing at a MySQL 8.0 test database (see
+`deploy/local/compose.envoy.yaml`) and are skipped without it; the remaining
+tests use a mock OIDC provider with real RSA signatures. No real client
 secret or identity-provider account is required. A real browser login/logout
 against the configured HTTPS site remains an explicit deployment acceptance step.
 

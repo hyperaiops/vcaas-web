@@ -2,7 +2,9 @@
 //
 // Used by the tree builder and the file-write route to guarantee that a
 // client-supplied path can never escape the workspace root and that writes
-// never land in generated/dependency directories.
+// never land in generated/dependency directories. With the PiWorker bridge as
+// the file source, writes are validated with `validateSafeFilePath` and
+// executed remotely — `resolveSafeFilePath` remains for any local-disk use.
 
 import "server-only";
 import path from "node:path";
@@ -51,15 +53,13 @@ export class WorkspacePathError extends Error {
   }
 }
 
-// Resolve a client-supplied relative path to an absolute file path inside the
-// workspace root, enforcing traversal/symlink/directory/ignored-name safety.
-// Returns the absolute path, or throws WorkspacePathError on any violation.
+// Validate client-supplied path segments (no disk access): rejects empty /
+// "." / ".." segments, embedded separators/NULs, and ignored names. Returns
+// the workspace-relative POSIX path. The bridge re-checks symlink/directory
+// safety server-side before writing, so no local fs checks are needed here.
 //
 // `segments` are the path parts (e.g. from a catch-all [...path] param).
-export async function resolveSafeFilePath(
-  rootPath: string,
-  segments: string[],
-): Promise<string> {
+export function validateSafeFilePath(segments: string[]): string {
   if (!segments.length) {
     throw new WorkspacePathError("INVALID_PATH", "必须提供文件路径。", { messageKey: "path.required" });
   }
@@ -80,7 +80,19 @@ export async function resolveSafeFilePath(
       });
     }
   }
+  return segments.join("/");
+}
 
+// Resolve a client-supplied relative path to an absolute file path inside the
+// workspace root, enforcing traversal/symlink/directory/ignored-name safety.
+// Returns the absolute path, or throws WorkspacePathError on any violation.
+//
+// `segments` are the path parts (e.g. from a catch-all [...path] param).
+export async function resolveSafeFilePath(
+  rootPath: string,
+  segments: string[],
+): Promise<string> {
+  validateSafeFilePath(segments);
   const resolved = path.normalize(path.join(rootPath, ...segments));
   // Must stay within rootPath.
   const rootWithSep = rootPath.endsWith(path.sep) ? rootPath : rootPath + path.sep;

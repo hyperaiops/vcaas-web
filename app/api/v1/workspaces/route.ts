@@ -1,11 +1,11 @@
-import path from "node:path";
-import fs from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { jsonResponse, errorResponse } from "@/app/lib/workspace/api-helpers";
-import { listWorkspaces, countWorkspaces, createWorkspace, workspaceIdUsed, WorkspaceError } from "@/app/lib/db";
+import { listWorkspaces, countWorkspaces, createWorkspace, workspaceIdUsed, deleteWorkspace, WorkspaceError } from "@/app/lib/db";
 import { requireUser } from "@/app/lib/auth/access";
 import { getUserQuotas } from "@/app/lib/workspace/usage";
 import { isValidWorkspaceId, type WorkspaceRow } from "@/app/lib/workspace/types";
+import { ensurePiWorker, deletePiWorker, uploadTemplate } from "@/app/lib/bridge/k8s";
+import { getTemplateTarball } from "@/app/lib/workspace/template";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,8 +29,6 @@ export async function GET() {
   });
 }
 
-const SKIP_NAMES = new Set(["node_modules", ".next", "out", ".git", "tsconfig.tsbuildinfo", "package-lock.json"]);
-
 export async function POST(request: Request) {
   const auth = await requireUser(request);
   if (!auth.ok) return auth.response;
@@ -47,38 +45,37 @@ export async function POST(request: Request) {
   if ((await countWorkspaces(auth.user.id)) >= maxWorkspaces) {
     return errorResponse(429, "WORKSPACE_LIMIT", `最多只能创建 ${maxWorkspaces} 个项目，请先删除不再需要的项目。`, { messageKey: "workspace.limitReached", args: { max: maxWorkspaces } });
   }
-  // These are runtime volumes; the template is shipped explicitly by Docker.
-  const root = path.resolve(/* turbopackIgnore: true */ process.env.WORKSPACE_FILES_ROOT ?? path.join(process.cwd(), ".data", "workspaces"));
-  const src = path.resolve(/* turbopackIgnore: true */ process.env.TEMPLATE_DIR ?? path.join(process.cwd(), "template"));
+  // Workspaces live on the agent pod's Longhorn PVC, not on local disk: the
+  // DB row reserves the identity, the PiWorker is ensured, and the template
+  // tarball initialises the empty volume through the bridge.
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48).replace(/-+$/, "") || "workspace";
-  await fs.mkdir(root, { recursive: true });
   for (let attempt = 0; attempt < 10; attempt++) {
     const finalId = id || `${slug}-${randomBytes(6).toString("hex")}`;
     if (await workspaceIdUsed(finalId)) {
       if (!id) continue;
       return errorResponse(409, "WORKSPACE_EXISTS", "该 ID 的工作区已存在。", { messageKey: "workspace.exists" });
     }
-    const workspacePath = path.join(/* turbopackIgnore: true */ root, finalId);
+    // Logical identifier only — no local directory backs this workspace.
+    const rootPath = `piworker://${finalId}`;
+    let row: WorkspaceRow;
     try {
-      // Non-recursive mkdir reserves this exact directory. Never adopt an existing one.
-      await fs.mkdir(workspacePath, { mode: 0o755 });
+      row = await createWorkspace({ id: finalId, name, rootPath, ownerId: auth.user.id });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-        if (!id) continue;
-        return errorResponse(409, "WORKSPACE_EXISTS", "该 ID 的工作区已存在。", { messageKey: "workspace.exists" });
+      if (error instanceof WorkspaceError) {
+        if (error.code === "WORKSPACE_EXISTS" && !id) continue;
+        return errorResponse(409, error.code, error.message,
+          error.messageKey ? { messageKey: error.messageKey, args: error.args } : undefined);
       }
-      return errorResponse(500, "WORKSPACE_CREATE_FAILED", "无法创建工作区目录。", { messageKey: "workspace.createDirFailed" });
+      return errorResponse(500, "WORKSPACE_CREATE_FAILED", "无法初始化工作区。", { messageKey: "workspace.initFailed" });
     }
     try {
-      await fs.cp(src, workspacePath, {
-        recursive: true,
-        filter: (source) => source === src || !SKIP_NAMES.has(path.basename(source)),
-      });
-      const row = await createWorkspace({ id: finalId, name, rootPath: workspacePath, ownerId: auth.user.id });
+      const handle = await ensurePiWorker(finalId);
+      await uploadTemplate(handle, await getTemplateTarball());
       return jsonResponse({ apiVersion: "v1", workspace: publicWorkspace(row) }, 201);
     } catch (error) {
-      // Only remove the directory reserved by this request, never an existing project.
-      await fs.rm(workspacePath, { recursive: true, force: true });
+      // Roll back: the volume is garbage-collected with the PiWorker CR.
+      await deletePiWorker(finalId).catch(() => {});
+      await deleteWorkspace(finalId, auth.user.id).catch(() => {});
       if (error instanceof WorkspaceError) {
         return errorResponse(409, error.code, error.message,
           error.messageKey ? { messageKey: error.messageKey, args: error.args } : undefined);

@@ -1,19 +1,16 @@
-// Server-only SQLite layer for workspace metadata.
+// Server-only MySQL layer for workspace metadata.
 //
-// SQLite is the index: it stores workspace rows (id, name, root path,
-// timestamps, last computed revision). The actual files for each workspace
-// live on disk under {WORKSPACE_FILES_ROOT}/{id}/ and are walked at request
-// time by the tree builder — same model as the Go API, generalised to many
-// workspaces.
+// MySQL is the index: it stores workspace rows (id, name, root path,
+// timestamps, last computed revision) plus the auth tables. The actual files
+// for each workspace live on the workspace's agent volume and are served by
+// the bridge — the web app holds no workspace files of its own.
 //
-// This server-only module initializes the existing SQLite schema and uses
-// Prisma for application queries. Workspace files remain on disk.
+// This server-only module connects Prisma to the MySQL 8.0 database via
+// DATABASE_URL (mysql://user:pass@host:3306/dbname). The schema is managed by
+// Prisma Migrate (prisma/migrations/); this module never runs DDL at startup.
 
 import "server-only";
-import path from "node:path";
-import fs from "node:fs";
 import crypto from "node:crypto";
-import { pathToFileURL } from "node:url";
 import { Prisma, PrismaClient } from "@prisma/client";
 import { isValidWorkspaceId, type WorkspaceRow } from "./workspace/types";
 import type { ApiMessageArgs, ApiMessageKey } from "./i18n/api-messages";
@@ -27,25 +24,12 @@ export type NewWorkspace = {
 
 let prismaInstance: Promise<PrismaClient> | null = null;
 
-function dbPath(): string {
-  return path.resolve(/* turbopackIgnore: true */ process.env.WORKSPACE_DB_PATH ?? path.join(process.cwd(), ".data", "workspaces.db"));
-}
-
 export function getPrisma(): Promise<PrismaClient> {
   if (prismaInstance) return prismaInstance;
-  const file = dbPath();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-
-  // Prisma's SQLite connector expects an existing file. Opening in append mode
-  // creates a new empty database without truncating an existing one.
-  fs.closeSync(fs.openSync(/* turbopackIgnore: true */ file, "a"));
-  const prisma = new PrismaClient({ datasources: { db: { url: pathToFileURL(file).href } } });
+  // Reads DATABASE_URL via prisma/schema.prisma's datasource block.
+  const prisma = new PrismaClient();
   const initializing = (async () => {
     await prisma.$connect();
-    await prisma.$queryRaw`PRAGMA journal_mode = WAL`;
-    await prisma.$executeRaw`PRAGMA foreign_keys = ON`;
-    await prisma.$queryRaw`PRAGMA busy_timeout = 5000`;
-    await migrate(prisma);
     return prisma;
   })().catch(async (error: unknown) => {
     if (prismaInstance === initializing) prismaInstance = null;
@@ -54,36 +38,6 @@ export function getPrisma(): Promise<PrismaClient> {
   });
   prismaInstance = initializing;
   return initializing;
-}
-
-async function migrate(db: PrismaClient): Promise<void> {
-  // Retain the previous idempotent bootstrap for both new and legacy databases.
-  // Prisma raw queries execute one SQL statement at a time.
-  await db.$transaction(async (tx) => {
-    await tx.$executeRaw`CREATE TABLE IF NOT EXISTS workspaces (
-      id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE,
-      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, revision TEXT
-    )`;
-    const columns = await tx.$queryRaw<{ name: string }[]>`PRAGMA table_info(workspaces)`;
-    if (!columns.some((column) => column.name === "owner_id")) {
-      await tx.$executeRaw`ALTER TABLE workspaces ADD COLUMN owner_id TEXT`;
-    }
-    await tx.$executeRaw`CREATE INDEX IF NOT EXISTS workspaces_owner ON workspaces(owner_id)`;
-    await tx.$executeRaw`CREATE TABLE IF NOT EXISTS workspace_ids (id TEXT PRIMARY KEY)`;
-    await tx.$executeRaw`INSERT OR IGNORE INTO workspace_ids SELECT id FROM workspaces`;
-    await tx.$executeRaw`CREATE TABLE IF NOT EXISTS auth_users (
-      id TEXT PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL,
-      name TEXT NOT NULL, UNIQUE(issuer, subject)
-    )`;
-    await tx.$executeRaw`CREATE TABLE IF NOT EXISTS auth_sessions (
-      token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES auth_users(id),
-      expires_at INTEGER NOT NULL, id_token TEXT NOT NULL
-    )`;
-    await tx.$executeRaw`CREATE TABLE IF NOT EXISTS auth_transactions (
-      token_hash TEXT PRIMARY KEY, state TEXT NOT NULL, nonce TEXT NOT NULL,
-      verifier TEXT NOT NULL, return_to TEXT NOT NULL, expires_at INTEGER NOT NULL
-    )`;
-  });
 }
 
 const workspaceFields = {

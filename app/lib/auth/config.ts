@@ -1,3 +1,5 @@
+// Config is intentionally read per call: tests rotate env between cases.
+// AUTH_ISSUER/AUTH_CLIENT_SECRET/... are never cached.
 import "server-only";
 
 function isLocalHttpDebug(origin: URL): boolean {
