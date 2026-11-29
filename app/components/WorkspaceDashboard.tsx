@@ -7,9 +7,12 @@ import { authenticatedFetch } from "@/app/lib/auth/client";
 import { useMessages } from "@/app/lib/i18n/context";
 import type { WorkspaceSummary } from "@/app/lib/workspace/types";
 
+type Quota = { maxWorkspaces: number; usedWorkspaces: number };
+
 export default function WorkspaceDashboard({ userName, canLogout = true }: { userName: string; canLogout?: boolean }) {
   const m = useMessages();
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
+  const [quota, setQuota] = useState<Quota | null>(null);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -40,8 +43,9 @@ export default function WorkspaceDashboard({ userName, canLogout = true }: { use
     try {
       const res = await authenticatedFetch("/api/v1/workspaces", { cache: "no-store" });
       if (!res.ok) throw new Error(m.dashboard.requestFailed({ status: String(res.status) }));
-      const data = (await res.json()) as { workspaces: WorkspaceSummary[] };
+      const data = (await res.json()) as { workspaces: WorkspaceSummary[]; quota?: Quota };
       setWorkspaces(data.workspaces);
+      setQuota(data.quota ?? null);
       return data.workspaces;
     } catch (err) {
       console.error("Workspace load failed", err);
@@ -73,14 +77,15 @@ export default function WorkspaceDashboard({ userName, canLogout = true }: { use
         body: JSON.stringify({ name }),
       });
       if (!res.ok) {
-        throw new Error(m.dashboard.requestFailed({ status: String(res.status) }));
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.error?.message ?? m.dashboard.requestFailed({ status: String(res.status) }));
       }
       dialogRef.current?.close();
       setNewName("");
       await refreshWorkspaces();
     } catch (err) {
       console.error("Workspace creation failed", err);
-      setCreateError(m.dashboard.createFailed);
+      setCreateError(err instanceof Error && err.message ? err.message : m.dashboard.createFailed);
     } finally {
       creatingRef.current = false;
       setCreating(false);
@@ -112,6 +117,11 @@ export default function WorkspaceDashboard({ userName, canLogout = true }: { use
           <span className="brand-mark" aria-hidden="true">{'</>'}</span>
           <span className="whitespace-nowrap text-xl font-extrabold tracking-tight sm:text-2xl">{m.common.brandName}<span className="text-[var(--brand-purple)]">.</span></span>
           <span className="ml-3 hidden border-l border-[var(--brand-line)] pl-4 text-sm text-[var(--brand-muted)] sm:inline">{m.dashboard.myWorkspaces}</span>
+          {quota && (
+            <span className="ml-3 hidden border-l border-[var(--brand-line)] pl-4 text-sm text-[var(--brand-muted)] md:inline">
+              {m.dashboard.quotaSummary({ count: quota.usedWorkspaces, maxCount: quota.maxWorkspaces })}
+            </span>
+          )}
           <UserMenu name={userName} canLogout={canLogout} />
         </div>
       </header>

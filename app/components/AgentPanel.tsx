@@ -21,6 +21,9 @@ type Message = {
   // `textKey` marks UI-generated bubbles (welcome, start-failure) so they
   // re-render on locale switch; real user/agent content always uses `text`.
   notice?: AgentPanelKey;
+  // Server-provided error text (e.g. quota exceeded) that has no catalog key;
+  // shown verbatim and takes precedence over `notice` when set.
+  noticeText?: string;
   textKey?: AgentPanelKey;
   truncated?: boolean;
 };
@@ -242,6 +245,20 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
   const [activityOpen, setActivityOpen] = useState<Record<string, boolean>>({});
   const [historyActivityTruncated, setHistoryActivityTruncated] = useState(false);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  // Per-workspace disk quota shown in the header; null until the quota fetch resolves.
+  const [quota, setQuota] = useState<{ usedBytes: number | null; maxBytes: number; overQuota: boolean } | null>(null);
+  useEffect(() => {
+    if (!workspaceId) return;
+    let cancelled = false;
+    authenticatedFetch(`${agentBase(workspaceId)}/quota`, { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        setQuota({ usedBytes: data.usedBytes ?? null, maxBytes: data.maxBytes, overQuota: !!data.overQuota });
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [workspaceId]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
   const retainedTurnRef = useRef<string | null>(null);
@@ -708,8 +725,13 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
           ? { ...m, notice: SEND_UNCERTAIN_NOTICE }
           : m));
       } else if (!res.ok && !lease.released && activeRef.current === lease && lease.turnId === turnId) {
+        // Surface the server's own message (e.g. disk-quota 413) when present;
+        // fall back to the catalog notice for generic failures.
+        const detail = res.status === 413
+          ? ((await res.json().catch(() => null))?.error?.message as string | undefined)
+          : undefined;
         setMessages((prev) => prev.map((m) => m.id === agentMsg.id
-          ? { ...m, streaming: false, phase: "failed", notice: res.status === 409 ? "noticeSendConflict" : "noticeSendFailed" }
+          ? { ...m, streaming: false, phase: "failed", notice: res.status === 409 ? "noticeSendConflict" : "noticeSendFailed", noticeText: detail }
           : m));
         restoreDraft(lease);
         setBusy(false);
@@ -825,6 +847,16 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
             <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
             <span className="truncate">{statusLabel}</span>
           </span>
+          {quota && quota.usedBytes !== null && (
+            <span
+              role="status"
+              title={ap.quotaLabel({ used: formatBytes(ap, quota.usedBytes), max: formatBytes(ap, quota.maxBytes) })}
+              className={`flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-xs ${quota.overQuota ? "border-red-300 bg-red-50 text-red-600" : "border-[#dce3d3] bg-white text-[var(--brand-muted)]"}`}
+            >
+              <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
+              <span className="whitespace-nowrap">{ap.quotaLabel({ used: formatBytes(ap, quota.usedBytes), max: formatBytes(ap, quota.maxBytes) })}{quota.overQuota ? ` · ${ap.quotaOver}` : ""}</span>
+            </span>
+          )}
           <IconTooltip label={ap.actionNewSession}>
             <button type="button" aria-label={ap.actionNewSession} onClick={() => void changeSession("new")}
               disabled={conn !== "open" || historyState !== "ready" || !sessionSupported || sessionSwitching || sessionActionPending || sessionUncertain || sessionMismatch || busy || otherBusy}
@@ -905,9 +937,10 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
               )}
               {m.phase === "uncertain" && <p className="mt-2 text-xs text-red-600">{ap.alertTurnUncertain}</p>}
               {m.phase === "stopped" && <p className="mt-2 text-xs text-neutral-500">{ap.alertTurnStopped}</p>}
-              {m.phase === "failed" && !m.notice && <p className="mt-2 text-xs text-red-600">{ap.alertTurnFailed}</p>}
+              {m.phase === "failed" && !m.notice && !m.noticeText && <p className="mt-2 text-xs text-red-600">{ap.alertTurnFailed}</p>}
               {m.truncated && <p className="mt-2 text-xs text-neutral-500">{ap.alertTurnTruncated}</p>}
-              {m.notice && <p className="mt-2 text-xs text-red-600">{ap[m.notice] as string}</p>}
+              {m.noticeText && <p className="mt-2 text-xs text-red-600">{m.noticeText}</p>}
+              {!m.noticeText && m.notice && <p className="mt-2 text-xs text-red-600">{ap[m.notice] as string}</p>}
             </div>
           </div>;
         })}

@@ -2,8 +2,9 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { jsonResponse, errorResponse } from "@/app/lib/workspace/api-helpers";
-import { listWorkspaces, createWorkspace, workspaceIdUsed, WorkspaceError } from "@/app/lib/db";
+import { listWorkspaces, countWorkspaces, createWorkspace, workspaceIdUsed, WorkspaceError } from "@/app/lib/db";
 import { requireUser } from "@/app/lib/auth/access";
+import { getUserQuotas } from "@/app/lib/workspace/usage";
 import { isValidWorkspaceId, type WorkspaceRow } from "@/app/lib/workspace/types";
 
 export const runtime = "nodejs";
@@ -16,7 +17,16 @@ function publicWorkspace(row: WorkspaceRow) {
 export async function GET() {
   const auth = await requireUser();
   if (!auth.ok) return auth.response;
-  return jsonResponse({ apiVersion: "v1", workspaces: (await listWorkspaces(auth.user.id)).map(publicWorkspace) });
+  const rows = await listWorkspaces(auth.user.id);
+  // Disk usage is intentionally NOT measured here — walking every workspace on
+  // each dashboard load is too slow. The chat page measures its own workspace
+  // via the agent/quota endpoint; the dashboard only reports project count.
+  const { maxWorkspaces } = getUserQuotas();
+  return jsonResponse({
+    apiVersion: "v1",
+    quota: { maxWorkspaces, usedWorkspaces: rows.length },
+    workspaces: rows.map(publicWorkspace),
+  });
 }
 
 const SKIP_NAMES = new Set(["node_modules", ".next", "out", ".git", "tsconfig.tsbuildinfo", "package-lock.json"]);
@@ -33,6 +43,10 @@ export async function POST(request: Request) {
   const id = typeof body.id === "string" ? body.id.trim() : "";
   if (!name) return errorResponse(400, "INVALID_REQUEST", "必须提供非空的 name 字段。", { messageKey: "request.nameRequired" });
   if (id && !isValidWorkspaceId(id)) return errorResponse(400, "INVALID_WORKSPACE_ID", "工作区 ID 只能包含小写字母、数字和连字符。", { messageKey: "workspace.invalidId" });
+  const { maxWorkspaces } = getUserQuotas();
+  if ((await countWorkspaces(auth.user.id)) >= maxWorkspaces) {
+    return errorResponse(429, "WORKSPACE_LIMIT", `最多只能创建 ${maxWorkspaces} 个项目，请先删除不再需要的项目。`, { messageKey: "workspace.limitReached", args: { max: maxWorkspaces } });
+  }
   // These are runtime volumes; the template is shipped explicitly by Docker.
   const root = path.resolve(/* turbopackIgnore: true */ process.env.WORKSPACE_FILES_ROOT ?? path.join(process.cwd(), ".data", "workspaces"));
   const src = path.resolve(/* turbopackIgnore: true */ process.env.TEMPLATE_DIR ?? path.join(process.cwd(), "template"));

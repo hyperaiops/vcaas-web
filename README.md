@@ -421,3 +421,9 @@ sequenceDiagram
 | Workspace API | Go 1.26 (custom binary) |
 | Agent Runtime | pi CLI (Node.js, litellm → kimi-k3) |
 | Project Template | Next.js 15 (Pages Router), React 19, sql.js (SQLite WASM) |
+
+
+## Longhron
+```bash
+kubectl apply -f https://raw.githubusercontent.com/longhorn/longhorn/v1.13.0/deploy/longhorn.yaml
+```

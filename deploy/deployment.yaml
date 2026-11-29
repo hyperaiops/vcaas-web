@@ -82,7 +82,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: webcontainer
-          image: ccr.ccs.tencentyun.com/vcaas/platform:release-20261127-1154
+          image: ccr.ccs.tencentyun.com/vcaas/platform:release-20261128-1426
           imagePullPolicy: IfNotPresent
           workingDir: /app
           ports:
@@ -136,14 +136,20 @@ spec:
               value: "10485760"
             - name: WORKSPACE_MAX_TOTAL_BYTES
               value: "52428800"
+            # Per-user quotas: max projects per account; a project over
+            # WORKSPACE_MAX_AGENT_BYTES on disk is blocked from new prompts.
+            - name: MAX_WORKSPACES_PER_USER
+              value: "3"
+            - name: WORKSPACE_MAX_AGENT_BYTES
+              value: "2147483648"
             # Reserved for the separate PVC/subPath integration.
             - name: PI_WORKSPACE_PVC_NAME
-              value: my-agent-workspace
+              value: my-agent-workspace-500mi
             # prod: agent RPC connects to the PiWorker ClusterIP Service.
             - name: PI_RUNTIME_MODE
               value: prod
             - name: PI_LITELLM_MODEL
-              value: glm-5.3-flash
+              value: qwen3.8-flash
             - name: PI_READY_TIMEOUT_MS
               value: "300000"
             - name: PI_WS_CONNECT_TIMEOUT_MS
@@ -185,7 +191,7 @@ spec:
         # Existing NFS PVC; do not replace or recreate it.
         - name: workspaces
           persistentVolumeClaim:
-            claimName: my-agent-workspace
+            claimName: my-agent-workspace-500mi
         - name: database
           persistentVolumeClaim:
             claimName: webcontainer-db

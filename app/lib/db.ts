@@ -101,6 +101,10 @@ export async function listWorkspaces(ownerId: string): Promise<WorkspaceRow[]> {
   });
 }
 
+export async function countWorkspaces(ownerId: string): Promise<number> {
+  return (await getPrisma()).workspace.count({ where: { ownerId } });
+}
+
 export async function getWorkspace(id: string): Promise<WorkspaceRow | null> {
   return (await getPrisma()).workspace.findUnique({ where: { id }, select: workspaceFields });
 }

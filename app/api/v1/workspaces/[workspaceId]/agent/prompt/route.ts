@@ -8,6 +8,8 @@ import { requireOwnedWorkspace } from "@/app/lib/auth/access";
 import { sendPrompt } from "@/app/lib/bridge/session";
 import { agentError, isClientId, readAgentBody } from "../lease";
 import { jsonResponse, errorResponse } from "@/app/lib/workspace/api-helpers";
+import { getOwnedWorkspace } from "@/app/lib/db";
+import { getUserQuotas, workspaceDiskUsage, formatBytes } from "@/app/lib/workspace/usage";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -24,6 +26,18 @@ export async function POST(request: Request, { params }: Context) {
   const message = typeof body.message === "string" ? body.message : "";
   if (!message.trim()) {
     return errorResponse(400, "EMPTY_PROMPT", "请输入消息。", { messageKey: "agent.emptyPrompt" });
+  }
+  // Disk quota gate: over the per-project ceiling the agent stays usable for
+  // reading the workspace but refuses new prompts until the user trims files.
+  const { maxAgentBytes } = getUserQuotas();
+  const row = await getOwnedWorkspace(workspaceId, auth.user.id);
+  if (row) {
+    const used = await workspaceDiskUsage(row.rootPath).catch(() => null);
+    if (used !== null && used > maxAgentBytes) {
+      return errorResponse(413, "WORKSPACE_QUOTA_EXCEEDED",
+        `项目磁盘用量 ${formatBytes(used)} 已超过上限 ${formatBytes(maxAgentBytes)}，请删除部分文件后再提问。`,
+        { messageKey: "agent.quotaExceeded", args: { used: formatBytes(used), max: formatBytes(maxAgentBytes) } });
+    }
   }
   try {
     await sendPrompt(workspaceId, body.clientId, message, body.turnId, typeof body.revision === "string" ? body.revision : undefined);

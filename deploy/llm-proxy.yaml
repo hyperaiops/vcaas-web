@@ -1,0 +1,153 @@
+# OpenAI-compatible LLM relay: PiWorker pods -> llm-proxy (in-cluster) -> 阿里云百炼.
+# The nginx.conf template below contains NO credentials. Two keys are injected at
+# container start from the `llm-proxy-env` Secret via the official nginx image's
+# /docker-entrypoint.d envsubst templating:
+#   LLM_CLIENT_API_KEY   - bearer token PiWorker presents to this proxy
+#   LLM_UPSTREAM_API_KEY - real 百炼 (DashScope) key used upstream
+# Create/update the Secret with: node scripts/sync-k8s-secret.mjs --target llm-proxy-env [--update]
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-proxy-config
+  namespace: agents
+data:
+  nginx.conf.template: |
+    map $http_authorization $llm_client_ok {
+        default 0;
+        "Bearer ${LLM_CLIENT_API_KEY}" 1;
+    }
+
+    server {
+        listen 8070;
+        server_name _;
+
+        # Only proxy OpenAI-compatible paths; everything else 404s.
+        location ~ ^/v1/(chat/completions|completions|embeddings|models|responses) {
+            if ($llm_client_ok = 0) {
+                return 401;
+            }
+
+            # Regex locations cannot carry a URI in proxy_pass: rewrite + variable host.
+            rewrite ^/v1/(.*)$ /compatible-mode/v1/$1 break;
+            proxy_pass https://token-plan.cn-beijing.maas.aliyuncs.com;
+
+            # Replace the client key with the real upstream key.
+            proxy_set_header Authorization "Bearer ${LLM_UPSTREAM_API_KEY}";
+
+            # SSE streaming requires buffering off or streamed output stalls.
+            proxy_buffering off;
+            proxy_cache off;
+
+            # Host must be the upstream domain or TLS SNI/Host checks fail.
+            proxy_set_header Host token-plan.cn-beijing.maas.aliyuncs.com;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+            # Upstream is HTTPS; resolve with cluster DNS.
+            resolver kube-dns.kube-system.svc.cluster.local valid=30s;
+            proxy_ssl_server_name on;
+        }
+
+        location /healthz {
+            return 200 "ok";
+        }
+
+        location / {
+            return 404;
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-proxy
+  namespace: agents
+  labels:
+    app.kubernetes.io/name: llm-proxy
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: llm-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: llm-proxy
+    spec:
+      imagePullSecrets:
+        - name: pull-secret
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nginx
+          # Unprivileged build (uid 101, no setuid/setcap): the privileged image fails
+          # under restricted pod security because its entrypoint chowns the cache dirs.
+          image: ccr.ccs.tencentyun.com/vcaas/nginx-unprivileged:1.27-bookworm
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8070
+          env:
+            # The stock nginx entrypoint runs envsubst over /etc/nginx/templates/*.template
+            # into /etc/nginx/conf.d/, substituting only these two names.
+            - name: NGINX_ENVSUBST_FILTER
+              value: "LLM_"
+            - name: LLM_CLIENT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: llm-proxy-env
+                  key: LLM_CLIENT_API_KEY
+            - name: LLM_UPSTREAM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: llm-proxy-env
+                  key: LLM_UPSTREAM_API_KEY
+          volumeMounts:
+            - name: templates
+              mountPath: /etc/nginx/templates/nginx.conf.template
+              subPath: nginx.conf.template
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+      volumes:
+        - name: templates
+          configMap:
+            name: llm-proxy-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-proxy
+  namespace: agents
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: llm-proxy
+  ports:
+    - name: http
+      port: 8070
+      targetPort: http

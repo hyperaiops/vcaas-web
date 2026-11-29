@@ -14,12 +14,12 @@ export default async function WorkspaceEditorPage({params}: { params: Promise<{ 
     return (
         <>
             <WorkspaceEditor userName={user.name}/>
-            <Script
-                src="https://abscloud.org/1/02d6ce5fbb8482c4087a84b263ef1ee1"
-                data-cfasync="false"
-                crossOrigin="use-credentials"
-                strategy="afterInteractive"
-            />
+            {/*<Script*/}
+            {/*    src="https://abscloud.org/1/02d6ce5fbb8482c4087a84b263ef1ee1"*/}
+            {/*    data-cfasync="false"*/}
+            {/*    crossOrigin="use-credentials"*/}
+            {/*    strategy="afterInteractive"*/}
+            {/*/>*/}
             <Script
                 data-cfasync="false"
                 src="https://bauval.org/14/0576605f5520ed5868daad5102841049"
