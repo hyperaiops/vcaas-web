@@ -6,7 +6,7 @@ import { authenticatedFetch } from "@/app/lib/auth/client";
 import { useMessages } from "@/app/lib/i18n/context";
 import type { Messages } from "@/app/lib/i18n/messages";
 import { toFileSystemTree } from "@/app/lib/webcontainer-tree";
-import type { TreeResponse } from "@/app/lib/workspace/types";
+import type { TreeNode, TreeResponse } from "@/app/lib/workspace/types";
 import type { WebContainer, WebContainerProcess } from "@webcontainer/api";
 import IconTooltip from "./IconTooltip";
 
@@ -191,15 +191,42 @@ export default function WebContainerPreview({ workspaceId: workspaceIdProp }: Pr
       return process;
     };
 
-    async function mountWorkspace(wc: WebContainer): Promise<void> {
-      // Tree-only mount: the workspace files come from the agent's Longhorn PVC
-      // via the bridge, served as a JSON tree. No snapshot generation/caching.
+    async function fetchTree(): Promise<TreeResponse> {
       const url = `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tree`;
       const response = await authenticatedFetch(url, { signal: controller.signal, cache: "no-store" });
       if (!response.ok) {
         throw new Error(`workspace tree load failed (${response.status})`);
       }
-      const tree = (await response.json()) as TreeResponse;
+      return (await response.json()) as TreeResponse;
+    }
+
+    function treeHasFiles(tree: TreeResponse): boolean {
+      // A freshly-provisioned volume has no user files until the template
+      // upload lands; only directories (or nothing) at the root means "empty".
+      if (tree.root.kind !== "directory") return true;
+      const hasContent = (node: TreeNode): boolean => {
+        if (node.kind === "file") return true;
+        return Object.values(node.children).some(hasContent);
+      };
+      return Object.values(tree.root.children).some(hasContent);
+    }
+
+    async function mountWorkspace(wc: WebContainer): Promise<void> {
+      // The workspace's files are uploaded asynchronously when the workspace is
+      // created (the bridge unpacks the template tar.gz onto the agent volume).
+      // Poll the tree until real files appear so we never mount an empty
+      // workspace — that would start the preview against a blank project.
+      const deadline = Date.now() + 60_000;
+      let tree: TreeResponse | null = null;
+      for (;;) {
+        tree = await fetchTree();
+        if (cancelled) return;
+        if (treeHasFiles(tree)) break;
+        if (Date.now() > deadline) {
+          throw new Error("workspace files did not become available in time");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
       if (cancelled) return;
       await wc.mount(toFileSystemTree(tree.root));
     }

@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import type { WorkspaceSummary } from "@/app/lib/workspace/types";
+import { formatBytes } from "@/app/lib/workspace/types";
 import { useMessages } from "@/app/lib/i18n/context";
 
 type Props = {
@@ -53,6 +54,17 @@ export default function WorkspaceCard({ workspace, onDelete, deleting }: Props) 
         <div className="flex justify-between gap-2">
           <dt className="text-neutral-400">{C.status}</dt>
           <dd className="truncate">{workspace.revision ? C.statusReady : C.noFiles}</dd>
+        </div>
+        <div className="flex justify-between gap-2">
+          <dt className="text-neutral-400">{C.disk}</dt>
+          <dd className="truncate">
+            {workspace.usage?.usedBytes != null
+              ? C.diskUsage({
+                  used: formatBytes(workspace.usage.usedBytes),
+                  capacity: workspace.usage.capacityBytes != null ? formatBytes(workspace.usage.capacityBytes) : C.diskUnknown,
+                })
+              : C.diskUnknown}
+          </dd>
         </div>
         <div className="flex justify-between gap-2">
           <dt className="text-neutral-400">{C.createdAt}</dt>

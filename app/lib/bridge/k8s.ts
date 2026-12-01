@@ -21,6 +21,7 @@ import * as k8s from "@kubernetes/client-node";
 import { createHash } from "node:crypto";
 import { getWorkspace } from "@/app/lib/db";
 import { isValidWorkspaceId } from "@/app/lib/workspace/types";
+import { ensureBridgeForward, releaseBridgeForward, PortForwardError } from "@/app/lib/bridge/port-forward";
 
 const GROUP = "ubi.pi.dev";
 const VERSION = "v1alpha1";
@@ -44,11 +45,12 @@ const READY_POLL_INTERVAL_MS = 1000;
 const READY_TIMEOUT_MS = Number(process.env.PI_READY_TIMEOUT_MS ?? "300000"); // 5 min: agent pod startup can take a while.
 
 // Local-dev override: when set, both the agent RPC WebSocket and the file
-// endpoints use this base instead of the in-cluster ClusterIP Service. Point it
-// at a `kubectl port-forward svc/<piworker-service> 8080:8080` so a locally-run
-// Next.js can reach a PiWorker running in the cluster,
-// e.g. PI_BRIDGE_URL_OVERRIDE=ws://localhost:8080. Path suffix (/v1/rpc) is
-// appended by the consumers; the scheme may be ws:// or http://.
+// endpoints use this base instead of the in-cluster ClusterIP Service, e.g.
+// PI_BRIDGE_URL_OVERRIDE=ws://localhost:8080. The matching `kubectl
+// port-forward` is managed automatically (see ./port-forward): established
+// once the PiWorker is Ready, switched when the Service name changes, killed
+// on delete/exit. Path suffix (/v1/rpc) is appended by the consumers; the
+// scheme may be ws:// or http://.
 const BRIDGE_URL_OVERRIDE = process.env.PI_BRIDGE_URL_OVERRIDE ?? "";
 
 export type AgentHandle = {
@@ -66,6 +68,22 @@ class K8sClientError extends Error {
 }
 
 export { K8sClientError };
+
+/** Delete the workspace's Longhorn-backed PVC (best-effort). The operator
+ * deliberately keeps no ownerReference on the claim so a rebuilt pod remounts
+ * its data; when the whole workspace is rolled back or deleted, the claim
+ * would otherwise leak — and worse, a stale claim makes the next workspace
+ * with the same id fail template upload ("workspace not empty"). The claim
+ * name mirrors the operator's derivation. */
+export async function deleteWorkspaceVolume(workspaceId: string): Promise<void> {
+  const { core } = apis();
+  const name = longhornWorkspaceVolumeName(workspaceId);
+  try {
+    await core.deleteNamespacedPersistentVolumeClaim(name, NAMESPACE);
+  } catch (err) {
+    if (!isNotFound(err)) throw err; // already gone is fine
+  }
+}
 
 // Lazy singleton: built once per server process. `loadFromDefault` reads disk.
 let _customApi: k8s.CustomObjectsApi | null = null;
@@ -169,27 +187,47 @@ export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal):
   const token = await readSecret(core, ref.name, ref.key || "token");
   signal?.throwIfAborted();
   // Local dev: swap the ClusterIP endpoint for a port-forwarded bridge so the
-  // locally-run server can reach the cluster-hosted PiWorker.
-  const finalEndpoint = BRIDGE_URL_OVERRIDE
-    ? `${BRIDGE_URL_OVERRIDE.replace(/\/+$/, "")}/v1/rpc`
-    : endpoint!;
-  return { endpoint: finalEndpoint, token };
+  // locally-run server can reach the cluster-hosted PiWorker. Establish the
+  // forward before returning — every consumer (agent connect, tree polling,
+  // template upload) goes through the override address.
+  if (BRIDGE_URL_OVERRIDE) {
+    const serviceName = pw.status!.serviceName!;
+    const overrideEndpoint = `${BRIDGE_URL_OVERRIDE.replace(/\/+$/, "")}/v1/rpc`;
+    try {
+      await ensureBridgeForward(workspaceId, serviceName);
+      // kubectl reports "Forwarding from" when the local socket binds, which
+      // says nothing about the path to the pod — probe the bridge end-to-end
+      // before handing the handle to template upload / agent connect.
+      await probeBridge(overrideEndpoint, token);
+    } catch (err) {
+      if (err instanceof PortForwardError) throw new K8sClientError("K8S", err.message);
+      throw err;
+    }
+    signal?.throwIfAborted();
+    return { endpoint: overrideEndpoint, token };
+  }
+  return { endpoint: endpoint!, token };
 }
 
 /** Delete the workspace's PiWorker (idempotent). The operator garbage-collects
- * the child resources, including the controller-owned LiteLLM key Secret. */
+ * the child resources, including the controller-owned LiteLLM key Secret. Also
+ * releases the local-dev port-forward if this workspace held it. */
 export async function deletePiWorker(workspaceId: string): Promise<void> {
   if (!isValidWorkspaceId(workspaceId)) return;
   const { custom } = apis();
   const worker = await safeGet(custom, workspaceId);
-  if (!worker) return;
-  assertManagedPiWorker(worker);
-  try {
-    await custom.deleteNamespacedCustomObject(GROUP, VERSION, NAMESPACE, PLURAL, workspaceId);
-  } catch (err) {
-    if (!isNotFound(err)) throw err; // already gone is fine
+  if (worker) {
+    assertManagedPiWorker(worker);
+    try {
+      await custom.deleteNamespacedCustomObject(GROUP, VERSION, NAMESPACE, PLURAL, workspaceId);
+    } catch (err) {
+      if (!isNotFound(err)) throw err; // already gone is fine
+    }
+    await waitForAbsence(custom, workspaceId);
   }
-  await waitForAbsence(custom, workspaceId);
+  // Release even when the CR was already gone: the forward may still point at
+  // a Service the operator is about to garbage-collect.
+  await releaseBridgeForward(workspaceId);
 }
 
 async function waitForAbsence(custom: k8s.CustomObjectsApi, workspaceId: string, signal?: AbortSignal): Promise<void> {
@@ -251,6 +289,30 @@ export type FileContent = { path: string; encoding: "utf-8" | "base64"; contents
 // bridgeBase converts the ws(s):// RPC endpoint into the http(s) base URL the
 // file endpoints share. In-cluster this is `ws://<svc>.<ns>.svc:8080`, so the
 // only change is the scheme.
+/** End-to-end probe through the port-forward: GET /v1/tree with the bearer
+ * token, retried briefly — a just-Ready pod can still reset the first
+ * connection while the forward's backend dials in. Throws K8sClientError when
+ * the path never comes up. */
+async function probeBridge(endpoint: string, token: string): Promise<void> {
+  const base = endpoint.replace(/^ws/, "http").replace(/\/v1\/rpc$/, "");
+  const url = `${base}/v1/tree?token=${encodeURIComponent(token)}`;
+  const deadline = Date.now() + 30_000;
+  let lastError: unknown = null;
+  for (let attempt = 0; Date.now() < deadline; attempt++) {
+    try {
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      if (res.ok) return;
+      lastError = new Error(`bridge probe returned ${res.status}`);
+      // 4xx means the path works but auth/routing is off — no point retrying.
+      if (res.status >= 400 && res.status < 500) break;
+    } catch (err) {
+      lastError = err;
+    }
+    await sleep(Math.min(500 * 2 ** attempt, 4000));
+  }
+  throw new K8sClientError("K8S", `Bridge is unreachable through the port-forward: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
+}
+
 function bridgeBase(handle: AgentHandle): string {
   return handle.endpoint.replace(/^ws/, "http").replace(/\/v1\/rpc$/, "");
 }
@@ -319,10 +381,13 @@ export async function uploadTemplate(handle: AgentHandle, tarball: Buffer): Prom
 // --- Longhorn volume usage ---------------------------------------------------
 //
 // The workspace's real disk usage lives on the agent pod's Longhorn PVC. The
-// operator names the backing Longhorn volume after the PiWorker CR:
+// operator names the PVC after the PiWorker CR:
 //   "pww-" + sha256(workspaceId).hex.slice(0, 56)
-// (mirrors the operator's workspaceClaimName derivation). Read
-// status.actualSize from the longhorn.io/v1beta2 Volume CR.
+// (mirrors the operator's workspaceClaimName derivation). The backing Longhorn
+// volume does NOT share that name — dynamic provisioning names it "pvc-<uuid>"
+// after the PV — so usage lookup goes PVC (agents ns) → spec.volumeName (the
+// PV name) → longhorn.io/v1beta2 Volume (longhorn-system). Read
+// status.actualSize (block-layer sparse allocation, not du) and spec.size.
 
 const LONGHORN_GROUP = "longhorn.io";
 const LONGHORN_VERSION = "v1beta2";
@@ -334,20 +399,35 @@ export function longhornWorkspaceVolumeName(workspaceId: string): string {
   return `pww-${digest.slice(0, 56)}`;
 }
 
-/** Actual bytes used by the workspace's Longhorn volume, or null when the
- * volume (or its size) is not yet reported — the UI shows "unknown". */
-export async function longhornWorkspaceUsage(workspaceId: string): Promise<number | null> {
-  const { custom } = apis();
+/** Disk usage of the workspace's Longhorn volume: actual bytes used
+ * (status.actualSize, block-layer sparse allocation — not du) and the
+ * provisioned capacity (spec.size, the hard ENOSPC limit). Fields are null
+ * when the volume or its size is not yet reported — the UI shows "unknown". */
+export async function longhornWorkspaceUsage(workspaceId: string): Promise<{ usedBytes: number | null; capacityBytes: number | null }> {
+  const unknown = { usedBytes: null, capacityBytes: null };
+  const { custom, core } = apis();
+  let pvName: string | undefined;
+  try {
+    const pvc = await core.readNamespacedPersistentVolumeClaim(longhornWorkspaceVolumeName(workspaceId), NAMESPACE);
+    pvName = (pvc.body as { spec?: { volumeName?: string } }).spec?.volumeName;
+  } catch (err) {
+    if (isNotFound(err)) return unknown; // volume not provisioned yet
+    throw err;
+  }
+  if (!pvName) return unknown; // claim exists but not yet bound
   try {
     const res = await custom.getNamespacedCustomObject(
-      LONGHORN_GROUP, LONGHORN_VERSION, LONGHORN_NAMESPACE, LONGHORN_PLURAL,
-      longhornWorkspaceVolumeName(workspaceId),
+      LONGHORN_GROUP, LONGHORN_VERSION, LONGHORN_NAMESPACE, LONGHORN_PLURAL, pvName,
     );
-    const status = (res.body as { status?: { actualSize?: string | number } }).status;
-    const size = Number(status?.actualSize);
-    return Number.isFinite(size) && size >= 0 ? size : null;
+    const body = res.body as { spec?: { size?: string | number }; status?: { actualSize?: string | number } };
+    const used = Number(body.status?.actualSize);
+    const capacity = Number(body.spec?.size);
+    return {
+      usedBytes: Number.isFinite(used) && used >= 0 ? used : null,
+      capacityBytes: Number.isFinite(capacity) && capacity > 0 ? capacity : null,
+    };
   } catch (err) {
-    if (isNotFound(err)) return null;
+    if (isNotFound(err)) return unknown;
     throw err;
   }
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import WorkspaceCard from "./WorkspaceCard";
 import UserMenu from "./UserMenu";
 import { authenticatedFetch } from "@/app/lib/auth/client";
@@ -11,6 +12,7 @@ type Quota = { maxWorkspaces: number; usedWorkspaces: number };
 
 export default function WorkspaceDashboard({ userName, canLogout = true }: { userName: string; canLogout?: boolean }) {
   const m = useMessages();
+  const router = useRouter();
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [quota, setQuota] = useState<Quota | null>(null);
   const [loading, setLoading] = useState(true);
@@ -80,9 +82,14 @@ export default function WorkspaceDashboard({ userName, canLogout = true }: { use
         const body = await res.json().catch(() => null);
         throw new Error(body?.error?.message ?? m.dashboard.requestFailed({ status: String(res.status) }));
       }
+      const body = (await res.json()) as { workspace?: { id?: string } };
+      const id = body?.workspace?.id;
+      if (!id) throw new Error(m.dashboard.requestFailed({ status: String(res.status) }));
       dialogRef.current?.close();
       setNewName("");
-      await refreshWorkspaces();
+      // Straight into the editor: the workspace volume is already scaffolded,
+      // and the editor page handles agent start + preview mount.
+      router.push(`/workspaces/${encodeURIComponent(id)}`);
     } catch (err) {
       console.error("Workspace creation failed", err);
       setCreateError(err instanceof Error && err.message ? err.message : m.dashboard.createFailed);

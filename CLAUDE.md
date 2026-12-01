@@ -132,12 +132,16 @@ on disk under `{WORKSPACE_FILES_ROOT}/{id}/` and are walked at request time.
 
 ## Data & env
 
-- `.data/` (gitignored) holds `workspaces.db`, scaffolded workspace files, and
-  the snapshot cache. Wiped on a fresh clone — workspaces are recreated from
-  `template/` via the dashboard.
-- `template/` (committed) is the scaffold source for new workspaces.
-- Env vars (see `.env.example`): `WORKSPACE_DB_PATH`, `WORKSPACE_FILES_ROOT`,
-  `SNAPSHOT_DIRECTORY`, `TEMPLATE_DIR`, optional `PI_BIN` / `PI_WORKSPACE_ROOT`.
+- **MySQL**（`DATABASE_URL`）是元数据索引（workspace 行 + auth 表），schema
+  由 Prisma Migrate 管理。workspace 文件**不在**应用本地——它们在每个
+  workspace 的 PiWorker Longhorn PVC 上，经 bridge `/v1/tree`、`/v1/files`
+  等端点读写；webcontainer pod 本身无状态、无磁盘。
+- `template/` (committed) is the scaffold source for new workspaces — packed
+  into a tar.gz and uploaded to the workspace volume via the bridge on creation.
+- Env vars (see `.env.example`): `DATABASE_URL`, `TEMPLATE_DIR`,
+  `MAX_WORKSPACES_PER_USER`, `PI_NAMESPACE`, `PI_LITELLM_*`,
+  `PI_WORKSPACE_STORAGE`, optional `PI_BRIDGE_URL_OVERRIDE`（本地 dev 自动
+  port-forward）/ `PI_BRIDGE_ALLOWED_ORIGIN`。
 
 ## Commands
 

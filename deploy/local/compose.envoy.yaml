@@ -12,13 +12,13 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ${ENVOY_TLS_CERT:-../.data/tls/tls.crt}
+        source: ${ENVOY_TLS_CERT:-../../.data/tls/tls.crt}
         target: /etc/envoy/tls/tls.crt
         read_only: true
         bind:
           create_host_path: false
       - type: bind
-        source: ${ENVOY_TLS_KEY:-../.data/tls/tls.key}
+        source: ${ENVOY_TLS_KEY:-../../.data/tls/tls.key}
         target: /etc/envoy/tls/tls.key
         read_only: true
         bind:

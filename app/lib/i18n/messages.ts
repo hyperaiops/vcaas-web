@@ -140,11 +140,14 @@ export const zhCN = {
   },
   workspaceCard: {
     confirmDelete: (params: { name: string }) =>
-      `确定删除「${params.name}」吗？\n\n此操作将永久删除工作区文件和缓存快照，且无法撤销。`,
+      `确定删除「${params.name}」吗？\n\n此操作将永久删除工作区文件，且无法撤销。`,
     hasFiles: "已有文件",
     noFiles: "暂无文件",
     status: "状态",
     statusReady: "已就绪",
+    disk: "磁盘",
+    diskUsage: (params: { used: string; capacity: string }) => `${params.used} / ${params.capacity}`,
+    diskUnknown: "未知",
     createdAt: "创建时间",
     updatedAt: "更新时间",
     open: "打开工作区",
@@ -168,7 +171,6 @@ export const zhCN = {
     statusCompacting: "正在整理上下文",
     statusWorking: "正在处理",
     quotaLabel: (params: { used: string; max: string }) => `磁盘 ${params.used} / ${params.max}`,
-    quotaOver: "已超额",
     statusSessionSwitched: "会话已切换",
     statusSessionUncertain: "会话状态未确认",
     statusSessionSwitching: "正在切换会话",

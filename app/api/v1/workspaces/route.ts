@@ -4,7 +4,7 @@ import { listWorkspaces, countWorkspaces, createWorkspace, workspaceIdUsed, dele
 import { requireUser } from "@/app/lib/auth/access";
 import { getUserQuotas } from "@/app/lib/workspace/usage";
 import { isValidWorkspaceId, type WorkspaceRow } from "@/app/lib/workspace/types";
-import { ensurePiWorker, deletePiWorker, uploadTemplate } from "@/app/lib/bridge/k8s";
+import { ensurePiWorker, deletePiWorker, deleteWorkspaceVolume, uploadTemplate, fetchTreeEntries, longhornWorkspaceUsage } from "@/app/lib/bridge/k8s";
 import { getTemplateTarball } from "@/app/lib/workspace/template";
 
 export const runtime = "nodejs";
@@ -18,14 +18,18 @@ export async function GET() {
   const auth = await requireUser();
   if (!auth.ok) return auth.response;
   const rows = await listWorkspaces(auth.user.id);
-  // Disk usage is intentionally NOT measured here — walking every workspace on
-  // each dashboard load is too slow. The chat page measures its own workspace
-  // via the agent/quota endpoint; the dashboard only reports project count.
+  // Disk usage comes from each workspace's Longhorn Volume CR — one K8s read
+  // per workspace, issued concurrently. Per-user workspace count is capped
+  // (default 3), so this stays cheap; individual failures degrade to "unknown"
+  // rather than failing the list.
   const { maxWorkspaces } = getUserQuotas();
+  const usages = await Promise.all(
+    rows.map((row) => longhornWorkspaceUsage(row.id).catch(() => ({ usedBytes: null, capacityBytes: null }))),
+  );
   return jsonResponse({
     apiVersion: "v1",
     quota: { maxWorkspaces, usedWorkspaces: rows.length },
-    workspaces: rows.map(publicWorkspace),
+    workspaces: rows.map((row, index) => ({ ...publicWorkspace(row), usage: usages[index] })),
   });
 }
 
@@ -73,14 +77,34 @@ export async function POST(request: Request) {
       await uploadTemplate(handle, await getTemplateTarball());
       return jsonResponse({ apiVersion: "v1", workspace: publicWorkspace(row) }, 201);
     } catch (error) {
-      // Roll back: the volume is garbage-collected with the PiWorker CR.
+      // Diagnose template refusal: when the bridge claims the fresh volume is
+      // "not empty", log what its own tree endpoint actually sees so the
+      // offending entries are visible in the server log.
+      if (error instanceof Error && error.message.includes("非空")) {
+        try {
+          const handle = await ensurePiWorker(finalId);
+          const entries = await fetchTreeEntries(handle);
+          console.error(`[workspaces] bridge reported non-empty for ${finalId}; tree entries:`, entries.map((e) => `${e.dir ? "d" : "f"} ${e.path}`).slice(0, 50));
+        } catch (diagErr) {
+          console.error(`[workspaces] non-empty diagnosis failed for ${finalId}:`, diagErr);
+        }
+      }
+      // Roll back: the PiWorker CR goes first, then the Longhorn claim it
+      // provisioned (the operator keeps no ownerRef on it — without this the
+      // claim leaks and a retried create hits "workspace not empty").
       await deletePiWorker(finalId).catch(() => {});
+      await deleteWorkspaceVolume(finalId).catch(() => {});
       await deleteWorkspace(finalId, auth.user.id).catch(() => {});
       if (error instanceof WorkspaceError) {
         return errorResponse(409, error.code, error.message,
           error.messageKey ? { messageKey: error.messageKey, args: error.args } : undefined);
       }
-      return errorResponse(500, "WORKSPACE_CREATE_FAILED", "无法初始化工作区。", { messageKey: "workspace.initFailed" });
+      // Surface the cause server-side and in the response detail — a bare
+      // "无法初始化工作区" hides actionable failures (kubectl missing, port
+      // in use, reconcile timeouts, bridge 4xx/5xx).
+      console.error(`[workspaces] create ${finalId} failed:`, error);
+      const detail = error instanceof Error ? error.message : String(error);
+      return errorResponse(500, "WORKSPACE_CREATE_FAILED", `无法初始化工作区。${detail}`, { messageKey: "workspace.initFailed" });
     }
   }
   return errorResponse(409, "WORKSPACE_EXISTS", "无法分配工作区 ID。", { messageKey: "workspace.idAllocationFailed" });

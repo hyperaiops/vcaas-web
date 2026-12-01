@@ -1,13 +1,14 @@
 // GET /api/v1/workspaces/[workspaceId]/agent/quota
 //
-// Returns the caller's disk usage and ceiling for this workspace so the chat
-// panel can show "available space" without computing anything client-side.
-// Usage is read from the workspace's Longhorn volume (the agent pod's PVC);
-// the web app holds no workspace volume of its own.
+// Returns this workspace's disk usage and provisioned capacity so the chat
+// panel can show "used / total" without computing anything client-side.
+// Both numbers come from the workspace's Longhorn volume (the agent pod's
+// PVC); the web app holds no workspace volume of its own. There is no soft
+// quota enforcement — the PVC capacity is the hard limit (writes fail with
+// ENOSPC), so these numbers are display-only.
 
 import { requireOwnedWorkspace } from "@/app/lib/auth/access";
 import { jsonResponse } from "@/app/lib/workspace/api-helpers";
-import { getUserQuotas } from "@/app/lib/workspace/usage";
 import { longhornWorkspaceUsage } from "@/app/lib/bridge/k8s";
 
 export const runtime = "nodejs";
@@ -19,15 +20,13 @@ export async function GET(request: Request, { params }: Context) {
   const { workspaceId } = await params;
   const auth = await requireOwnedWorkspace(workspaceId, request);
   if (!auth.ok) return auth.response;
-  const { maxAgentBytes } = getUserQuotas();
-  const usedBytes = await longhornWorkspaceUsage(workspaceId).catch(() => null);
+  const { usedBytes, capacityBytes } = await longhornWorkspaceUsage(workspaceId).catch(() => ({ usedBytes: null, capacityBytes: null }));
   return jsonResponse({
     apiVersion: "v1",
     workspaceId,
     usedBytes,
-    // Display ceiling only — the hard limit is the PVC's Longhorn capacity.
-    maxBytes: maxAgentBytes,
-    remainingBytes: usedBytes === null ? null : Math.max(0, maxAgentBytes - usedBytes),
-    overQuota: usedBytes !== null && usedBytes > maxAgentBytes,
+    // The real provisioned capacity of the Longhorn PVC — the hard limit.
+    maxBytes: capacityBytes,
+    remainingBytes: usedBytes === null || capacityBytes === null ? null : Math.max(0, capacityBytes - usedBytes),
   });
 }

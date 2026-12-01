@@ -245,8 +245,8 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
   const [activityOpen, setActivityOpen] = useState<Record<string, boolean>>({});
   const [historyActivityTruncated, setHistoryActivityTruncated] = useState(false);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
-  // Per-workspace disk quota shown in the header; null until the quota fetch resolves.
-  const [quota, setQuota] = useState<{ usedBytes: number | null; maxBytes: number; overQuota: boolean } | null>(null);
+  // Per-workspace disk usage shown in the header; null until the fetch resolves.
+  const [quota, setQuota] = useState<{ usedBytes: number | null; maxBytes: number | null } | null>(null);
   useEffect(() => {
     if (!workspaceId) return;
     let cancelled = false;
@@ -254,7 +254,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (cancelled || !data) return;
-        setQuota({ usedBytes: data.usedBytes ?? null, maxBytes: data.maxBytes, overQuota: !!data.overQuota });
+        setQuota({ usedBytes: data.usedBytes ?? null, maxBytes: data.maxBytes ?? null });
       })
       .catch(() => {});
     return () => { cancelled = true; };
@@ -850,11 +850,11 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
           {quota && quota.usedBytes !== null && (
             <span
               role="status"
-              title={ap.quotaLabel({ used: formatBytes(ap, quota.usedBytes), max: formatBytes(ap, quota.maxBytes) })}
-              className={`flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-xs ${quota.overQuota ? "border-red-300 bg-red-50 text-red-600" : "border-[#dce3d3] bg-white text-[var(--brand-muted)]"}`}
+              title={ap.quotaLabel({ used: formatBytes(ap, quota.usedBytes), max: quota.maxBytes === null ? "—" : formatBytes(ap, quota.maxBytes) })}
+              className="flex shrink-0 items-center gap-1 rounded-full border border-[#dce3d3] bg-white px-2.5 py-1 text-xs text-[var(--brand-muted)]"
             >
               <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
-              <span className="whitespace-nowrap">{ap.quotaLabel({ used: formatBytes(ap, quota.usedBytes), max: formatBytes(ap, quota.maxBytes) })}{quota.overQuota ? ` · ${ap.quotaOver}` : ""}</span>
+              <span className="whitespace-nowrap">{ap.quotaLabel({ used: formatBytes(ap, quota.usedBytes), max: quota.maxBytes === null ? "—" : formatBytes(ap, quota.maxBytes) })}</span>
             </span>
           )}
           <IconTooltip label={ap.actionNewSession}>

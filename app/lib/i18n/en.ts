@@ -136,11 +136,14 @@ export const enUS: Messages = {
   },
   workspaceCard: {
     confirmDelete: (params: { name: string }) =>
-      `Delete "${params.name}"?\n\nThis permanently deletes the workspace files and cached snapshots. It cannot be undone.`,
+      `Delete "${params.name}"?\n\nThis permanently deletes the workspace files. It cannot be undone.`,
     hasFiles: "Has files",
     noFiles: "No files yet",
     status: "Status",
     statusReady: "Ready",
+    disk: "Disk",
+    diskUsage: (params: { used: string; capacity: string }) => `${params.used} / ${params.capacity}`,
+    diskUnknown: "Unknown",
     createdAt: "Created",
     updatedAt: "Updated",
     open: "Open workspace",
@@ -164,7 +167,6 @@ export const enUS: Messages = {
     statusCompacting: "Compacting context",
     statusWorking: "Working",
     quotaLabel: (params: { used: string; max: string }) => `Disk ${params.used} / ${params.max}`,
-    quotaOver: "Over quota",
     statusSessionSwitched: "Session switched",
     statusSessionUncertain: "Session status unconfirmed",
     statusSessionSwitching: "Switching session",

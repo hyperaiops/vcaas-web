@@ -3,6 +3,7 @@ import { jsonResponse, errorResponse } from "@/app/lib/workspace/api-helpers";
 import { deleteWorkspace } from "@/app/lib/db";
 import { requireOwnedWorkspace } from "@/app/lib/auth/access";
 import { forceShutdown } from "@/app/lib/bridge/session";
+import { deleteWorkspaceVolume } from "@/app/lib/bridge/k8s";
 import { getWorkspaceLimits } from "@/app/lib/workspace/limits";
 
 export const runtime = "nodejs";
@@ -16,24 +17,18 @@ export async function GET(_request: Request, { params }: Context) {
   if (!resolved.ok) return resolved.response;
   const { workspace, tree } = resolved;
 
-  const base = `/api/v1/workspaces/${workspace.id}`;
   return jsonResponse({
     apiVersion: "v1",
     workspace: { id: workspace.id, revision: tree.revision },
     limits: getWorkspaceLimits(),
-    // The tree is served by the PiWorker bridge; no snapshot mount source.
-    defaultMountSource: "tree",
-    mountSources: {
-      tree: { status: "ready", href: `${base}/tree`, mediaType: "application/vnd.webcontainer.tree+json", sizeBytes: tree.sizeBytes },
-      snapshot: { status: "unavailable" },
-    },
   });
 }
 
 // DELETE — remove a workspace: shutting down the agent deletes the PiWorker
-// CR, and the operator's finalizer garbage-collects the workspace volume; the
-// DB row is removed last. Deleting the agent first means a crash between the
-// two leaves an orphaned DB row (re-deletable) rather than orphaned resources.
+// CR; the Longhorn claim is removed explicitly (the operator keeps no ownerRef
+// on it, so CR deletion alone would leak the volume); the DB row is removed
+// last. Deleting the agent first means a crash between the two leaves an
+// orphaned DB row (re-deletable) rather than orphaned resources.
 export async function DELETE(_request: Request, { params }: Context) {
   const { workspaceId } = await params;
   const auth = await requireOwnedWorkspace(workspaceId, _request);
@@ -43,6 +38,7 @@ export async function DELETE(_request: Request, { params }: Context) {
   } catch {
     return errorResponse(503, "WORKSPACE_AGENT_SHUTDOWN_FAILED", "无法停止工作区智能助手，请稍后重试删除。", { messageKey: "workspace.agentShutdownFailed" });
   }
+  await deleteWorkspaceVolume(workspaceId).catch(() => {});
   await deleteWorkspace(workspaceId, auth.user.id);
   return jsonResponse({ apiVersion: "v1", deleted: workspaceId });
 }

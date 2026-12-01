@@ -18,23 +18,6 @@ export type TreeResponse = {
   root: TreeNode;
 };
 
-export type MountSource = {
-  status: "ready" | "unavailable" | "pending" | "failed";
-  href?: string;
-  mediaType?: string;
-  sizeBytes?: number;
-  sha256?: string;
-  format?: string;
-};
-
-export type WorkspaceManifest = {
-  apiVersion: "v1";
-  workspace: { id: string; revision: string };
-  defaultMountSource: "tree" | "snapshot";
-  mountSources: { tree: MountSource; snapshot: MountSource };
-  limits: WorkspaceLimits;
-};
-
 export type WorkspaceRow = {
   id: string;
   name: string;
@@ -74,5 +57,21 @@ export type WorkspaceSummary = {
   revision: string | null;
   createdAt: string;
   updatedAt: string;
+  // Longhorn volume usage (block-layer actualSize) + provisioned capacity;
+  // null when the volume or its size is not yet reported.
+  usage?: { usedBytes: number | null; capacityBytes: number | null };
 };
+
+/** Human-readable byte size for usage display. Client-safe. */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 100 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+}
 
