@@ -2,10 +2,11 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { authenticatedFetch } from "@/app/lib/auth/client";
-import { MAX_COMMAND_BYTES, MAX_HISTORY_DETAIL_BYTES, MAX_PATH_BYTES, MAX_TURN_DETAIL_BYTES, type Activity, type ActivityMetrics } from "@/app/lib/bridge/activity-types";
+import { MAX_COMMAND_BYTES, MAX_PATH_BYTES, MAX_TURN_DETAIL_BYTES, type Activity, type ActivityMetrics } from "@/app/lib/bridge/activity-types";
 import { useMessages } from "@/app/lib/i18n/context";
 import type { Messages } from "@/app/lib/i18n/messages";
 import IconTooltip from "./IconTooltip";
+import SessionMenu, { type SessionInfo } from "./SessionMenu";
 
 type TurnPhase = "running" | "retrying" | "compacting" | "stopping" | "uncertain" | "done" | "stopped" | "failed";
 type Message = {
@@ -38,7 +39,7 @@ type PiEvent =
 
 const isFinished = (phase: TurnPhase) => phase === "done" || phase === "stopped" || phase === "failed";
 
-type AgentPanelKey = keyof Messages["agentPanel"];
+type AgentPanelKey = { [K in keyof Messages["agentPanel"]]: Messages["agentPanel"][K] extends string | ((...args: never[]) => string) ? K : never }[keyof Messages["agentPanel"]];
 
 const ACTIVITY_NAME_KEYS = {
   read: "activityNameRead", write: "activityNameWrite", edit: "activityNameEdit", bash: "activityNameBash",
@@ -118,14 +119,14 @@ type ConnState = "connecting" | "open" | "closed" | "error";
 
 const ATTACHMENTS_DIR = ".attachments";
 
-// Locale-neutral size parts; the surrounding sentence comes from the catalog.
-function formatBytesParts(bytes: number): { value: string; bytes: string } {
-  const value = bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(2)} MiB` : `${(bytes / 1024).toFixed(2)} KiB`;
-  return { value, bytes: bytes.toLocaleString("en-US") };
+// Disk usage displays in GiB ("0.06 G"); attachment limits stay in MiB
+// ("10.00 MiB") — GiB would round a 10 MiB limit to a useless "0.01 G".
+function formatBytes(bytes: number): string {
+  return `${(bytes / 1024 ** 3).toFixed(2)} G`;
 }
 
-function formatBytes(m: Messages["agentPanel"], bytes: number): string {
-  return m.formatBytesDetail(formatBytesParts(bytes));
+function formatMebibytes(bytes: number): string {
+  return `${(bytes / 1024 ** 2).toFixed(2)} MiB`;
 }
 
 // Upload failures are either a stable catalog key (plus vars), a verbatim
@@ -205,7 +206,6 @@ const agentBase = (wid: string) => `/api/v1/workspaces/${encodeURIComponent(wid)
 // without touching message state; rendered text never feeds back into logic.
 const SEND_UNCERTAIN_NOTICE: AgentPanelKey = "noticeSendUncertain";
 const STOP_UNCERTAIN_NOTICE: AgentPanelKey = "noticeStopUncertain";
-const HISTORY_UNCONFIRMED_NOTICE: AgentPanelKey = "noticeHistoryUnconfirmed";
 const SESSION_MISMATCH_NOTICE: AgentPanelKey = "noticeSessionMismatch";
 const WELCOME_ID = 0;
 const welcome: Message = {
@@ -234,8 +234,8 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
   const [conn, setConn] = useState<ConnState>("connecting");
   const [historyState, setHistoryState] = useState<"loading" | "ready" | "error">("loading");
   const [sessionSupported, setSessionSupported] = useState(false);
-  const [canRestore, setCanRestore] = useState(false);
-  const [restoreNeedsMigration, setRestoreNeedsMigration] = useState(false);
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [activeSession, setActiveSession] = useState<string | null>(null);
   const [sessionSwitching, setSessionSwitching] = useState(false);
   const [sessionActionPending, setSessionActionPending] = useState(false);
   const [sessionUncertain, setSessionUncertain] = useState(false);
@@ -320,91 +320,36 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
 
     async function loadHistory(lease: Activation) {
       const current = () => !lease.released && activeRef.current === lease;
-      if (!current() || !lease.ready || lease.serverBusy || lease.historyReady || lease.historyLoading) return;
+      if (!current() || !lease.ready || lease.historyReady || lease.historyLoading) return;
       lease.historyLoading = true;
-      const requestedAt = lease.sequence;
-      let retry = false;
       try {
         const res = await authenticatedFetch(`${agentBase(wid)}/session?clientId=${encodeURIComponent(lease.clientId)}`, {
           cache: "no-store", signal: lease.controller.signal,
         });
         if (!current()) return;
-        if (res.status === 409) {
-          retry = lease.sequence !== requestedAt;
-          return;
-        }
-        if (!res.ok) throw new Error("history request failed");
+        if (!res.ok) throw new Error("session list request failed");
         const body: unknown = await res.json();
         if (!current()) return;
-        if (!body || typeof body !== "object" || !("supported" in body)) throw new Error("invalid history response");
-        if (body.supported === false) {
-          lease.historySupported = false;
-          lease.historyReady = true;
+        if (!body || typeof body !== "object" || !("supported" in body)) throw new Error("invalid session response");
+        if (body.supported !== true) {
           setSessionSupported(false);
-          setHistoryState("ready");
-          return;
+          setSessions([]);
+          setActiveSession(null);
+        } else {
+          setSessionSupported(true);
+          setActiveSession("active" in body && typeof body.active === "string" ? body.active : null);
+          const raw = "sessions" in body && Array.isArray(body.sessions) ? body.sessions : [];
+          setSessions(raw.flatMap((item: unknown) => {
+            if (!item || typeof item !== "object" || !("id" in item) || typeof item.id !== "string") return [];
+            return [{ id: item.id, startedAt: "startedAt" in item && typeof item.startedAt === "string" ? item.startedAt : "" }];
+          }));
         }
-        if (body.supported !== true || !("sequence" in body) || !Number.isSafeInteger(body.sequence) ||
-            !("revision" in body) || typeof body.revision !== "string" || !("canRestore" in body) || typeof body.canRestore !== "boolean" ||
-            !("messages" in body) || !Array.isArray(body.messages)) throw new Error("invalid history response");
-        if (!lease.ready || lease.serverBusy || body.sequence !== lease.sequence || body.revision !== lease.revision) {
-          retry = lease.ready && !lease.serverBusy && typeof body.sequence === "number" &&
-            (body.sequence < lease.sequence || (body.sequence === lease.sequence && body.revision !== lease.revision));
-          return;
-        }
-        setSessionSupported(true);
-        setCanRestore(body.canRestore);
-        setRestoreNeedsMigration("restoreNeedsMigration" in body && body.restoreNeedsMigration === true);
-        lease.historySupported = true;
-        const matchedIndex = "reconciledTurnId" in body && body.reconciledTurnId === lease.lastTurnId &&
-          "reconciledIndex" in body && typeof body.reconciledIndex === "number" && Number.isSafeInteger(body.reconciledIndex)
-          ? body.reconciledIndex : -1;
-        const matchedItem: unknown = matchedIndex >= 0 ? body.messages[matchedIndex] : null;
-        const matched = !!lease.lastTurnId && !!matchedItem && typeof matchedItem === "object" &&
-          "role" in matchedItem && matchedItem.role === "agent" && "id" in matchedItem && typeof matchedItem.id === "string";
-        const pendingMatch = !!matched && !!lease.lastTurnId && pendingTurnsRef.current.has(lease.lastTurnId);
-        if (pendingTurnsRef.current.size - (pendingMatch ? 1 : 0) > 0 || (lease.lastTurnId && !matched) ||
-            (unconfirmedTurnRef.current && (!matched || lease.lastTurnId !== unconfirmedTurnRef.current))) {
-          if (!unconfirmedTurnRef.current) unconfirmedTurnRef.current = pendingTurnsRef.current.values().next().value ?? lease.lastTurnId;
-          setSessionNotice(sessionMismatchRef.current ? SESSION_MISMATCH_NOTICE : HISTORY_UNCONFIRMED_NOTICE);
-          lease.historyReady = true;
-          setHistoryState("ready");
-          return;
-        }
-        const restored: Message[] = body.messages.map((item: unknown, index: number) => {
-          if (!item || typeof item !== "object" || !("role" in item) || !("text" in item) ||
-              (item.role !== "user" && item.role !== "agent") || typeof item.text !== "string") throw new Error("invalid history message");
-          const sourceId = "id" in item && typeof item.id === "string" ? item.id : undefined;
-          const turnId = matched && index === matchedIndex ? lease.lastTurnId ?? undefined : sourceId ? historyTurnIdsRef.current.get(sourceId) : undefined;
-          return { id: idRef.current++, sourceId, turnId, role: item.role, text: item.text,
-            activities: parseActivities("activities" in item ? item.activities : undefined), truncated: "truncated" in item && item.truncated === true };
-        });
-        const detailBytes = restored.reduce((total, message) => total + (message.activities ?? []).reduce(
-          (sum, activity) => sum + (activity.detail ? new TextEncoder().encode(activity.detail.value).length : 0), 0), 0);
-        if (detailBytes > MAX_HISTORY_DETAIL_BYTES) throw new Error("history details too large");
-        if (matched && matchedItem && typeof matchedItem === "object" && "id" in matchedItem && typeof matchedItem.id === "string" && lease.lastTurnId) {
-          pendingTurnsRef.current.delete(lease.lastTurnId);
-          historyTurnIdsRef.current.set(matchedItem.id, lease.lastTurnId);
-          if (unconfirmedTurnRef.current === lease.lastTurnId) unconfirmedTurnRef.current = null;
-        }
-        const latest = [...restored].reverse().find((message) => message.role === "agent");
-        const latestKey = latest ? activityKey(latest) : null;
-        if (latestKey !== latestActivityKeyRef.current) setActivityOpen({});
-        latestActivityKeyRef.current = latestKey;
-        setHistoryActivityTruncated("activityTruncated" in body && body.activityTruncated === true);
-        setMessages(restored.length ? restored : [welcome]);
-        sessionMismatchRef.current = false;
-        setSessionMismatch(false);
-        setSessionNotice((notice) => notice === HISTORY_UNCONFIRMED_NOTICE || notice === SESSION_MISMATCH_NOTICE ? "" : notice);
-        lease.lastTurnId = null;
-        retainedTurnRef.current = null;
         lease.historyReady = true;
         setHistoryState("ready");
       } catch {
         if (current()) setHistoryState("error");
       } finally {
         lease.historyLoading = false;
-        if (retry && current() && lease.ready && !lease.serverBusy) void loadHistory(lease);
       }
     }
 
@@ -449,7 +394,6 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
               const initiatedHere = lease.sessionActionRevision === lease.revision;
               lease.sessionActionRevision = null;
               lease.historyReady = false;
-              setCanRestore(false);
               setHistoryState("loading");
               if (event.revisionReason === "transport" && lease.turnId) restoreDraft(lease);
               if (event.revisionReason !== "transport") {
@@ -611,7 +555,8 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
       activeRef.current = activation;
       setHistoryState("loading");
       setSessionSupported(false);
-      setCanRestore(false);
+      setSessions([]);
+      setActiveSession(null);
       setSessionSwitching(false);
       setSessionActionPending(false);
       setSessionUncertain(false);
@@ -651,7 +596,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
       if (maxFileBytes !== null && file.size > maxFileBytes) {
         setAttachments((prev) => [...prev, {
           name: file.name, path: attachmentPath, status: "failed",
-          error: { kind: "key", key: "attachmentTooLarge", vars: { actual: formatBytes(ap, file.size), limit: formatBytes(ap, maxFileBytes) } },
+          error: { kind: "key", key: "attachmentTooLarge", vars: { actual: formatMebibytes(file.size), limit: formatMebibytes(maxFileBytes) } },
         }]);
         continue;
       }
@@ -664,7 +609,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
         );
         if (!res.ok) {
           const detail = await uploadError(res);
-          const error: UploadErrorValue = { kind: "sized", size: formatBytes(ap, file.size), detail };
+          const error: UploadErrorValue = { kind: "sized", size: formatMebibytes(file.size), detail };
           setAttachments((prev) => prev.map((a) => (a.path === attachmentPath ? { ...a, status: "failed", error } : a)));
         } else {
           setAttachments((prev) => prev.map((a) => (a.path === attachmentPath ? { ...a, status: "ready" } : a)));
@@ -750,14 +695,11 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
     }
   }
 
-  async function changeSession(action: "new" | "restore") {
+  async function changeSession(action: "new" | "restore", sessionId?: string) {
     const lease = activeRef.current;
     if (!lease || lease.released || !lease.ready || !lease.historyReady || !lease.revision ||
-        lease.serverBusy || lease.sessionActionPending || sessionMismatchRef.current || lease.turnId !== null || !sessionSupported || sessionUncertain ||
-        (action === "restore" && !canRestore)) return;
+        lease.serverBusy || lease.sessionActionPending || sessionMismatchRef.current || lease.turnId !== null || !sessionSupported || sessionUncertain) return;
     if (unconfirmedTurnRef.current && !window.confirm(ap.confirmDiscardUnconfirmed)) return;
-    const confirmMigration = action === "restore" && restoreNeedsMigration;
-    if (confirmMigration && !window.confirm(ap.confirmMigration)) return;
     lease.sessionActionPending = true;
     lease.sessionActionRevision = lease.revision;
     setSessionActionPending(true);
@@ -766,7 +708,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
       const res = await authenticatedFetch(`${agentBase(lease.workspaceId)}/session`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clientId: lease.clientId, revision: lease.revision, action, confirmMigration }),
+        body: JSON.stringify({ clientId: lease.clientId, revision: lease.revision, action, ...(sessionId ? { sessionId } : {}) }),
         signal: lease.controller.signal,
       });
       if (lease.released || activeRef.current !== lease) return;
@@ -775,14 +717,18 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
       if (!res.ok) {
         lease.sessionActionRevision = null;
         const code = body?.error?.code;
-        if (code === "SESSION_NOT_SAVED") setSessionNotice("noticeSessionNotSaved");
-        else if (code === "SESSION_EXPIRED") { setCanRestore(false); setSessionNotice("noticeSessionExpired"); }
-        else if (code === "SESSION_CHANGED" || code === "AGENT_BUSY") setSessionNotice("noticeSessionChanged");
+        if (code === "SESSION_NOT_FOUND") setSessionNotice("noticeSessionExpired");
+        else if (code === "AGENT_BUSY") setSessionNotice("noticeSessionChanged");
         else setSessionNotice("noticeSessionSwitchFailed");
         if (res.status >= 500) { lease.historyReady = false; setSessionUncertain(true); }
-      } else if (body.cancelled === true) {
-        lease.sessionActionRevision = null;
-        setSessionNotice("noticeSessionCancelled");
+      } else {
+        // Reflect the switch locally; the next connect already runs the new session.
+        setActiveSession(action === "new" ? null : sessionId ?? null);
+        if (action === "new") setMessages([welcome]);
+        lease.historyReady = false;
+        setHistoryState("loading");
+        // A session switch restarts the agent connection; history listing
+        // refreshes once the SSE snapshot marks the lease ready again.
       }
     } catch {
       lease.sessionActionRevision = null;
@@ -850,27 +796,21 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
           {quota && quota.usedBytes !== null && (
             <span
               role="status"
-              title={ap.quotaLabel({ used: formatBytes(ap, quota.usedBytes), max: quota.maxBytes === null ? "—" : formatBytes(ap, quota.maxBytes) })}
+              title={ap.quotaLabel({ used: formatBytes(quota.usedBytes), max: quota.maxBytes === null ? "—" : formatBytes(quota.maxBytes) })}
               className="flex shrink-0 items-center gap-1 rounded-full border border-[#dce3d3] bg-white px-2.5 py-1 text-xs text-[var(--brand-muted)]"
             >
               <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
-              <span className="whitespace-nowrap">{ap.quotaLabel({ used: formatBytes(ap, quota.usedBytes), max: quota.maxBytes === null ? "—" : formatBytes(ap, quota.maxBytes) })}</span>
+              <span className="whitespace-nowrap">{ap.quotaLabel({ used: formatBytes(quota.usedBytes), max: quota.maxBytes === null ? "—" : formatBytes(quota.maxBytes) })}</span>
             </span>
           )}
-          <IconTooltip label={ap.actionNewSession}>
-            <button type="button" aria-label={ap.actionNewSession} onClick={() => void changeSession("new")}
-              disabled={conn !== "open" || historyState !== "ready" || !sessionSupported || sessionSwitching || sessionActionPending || sessionUncertain || sessionMismatch || busy || otherBusy}
-              className="flex h-10 w-10 items-center justify-center rounded-md text-[var(--brand-ink)] hover:bg-[#eff5d9] disabled:pointer-events-none disabled:opacity-40">
-              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M12 5v14M5 12h14" /></svg>
-            </button>
-          </IconTooltip>
-          <IconTooltip label={ap.actionRestoreSessionHint}>
-            <button type="button" aria-label={ap.actionRestoreSession} onClick={() => void changeSession("restore")}
-              disabled={conn !== "open" || historyState !== "ready" || !sessionSupported || !canRestore || sessionSwitching || sessionActionPending || sessionUncertain || sessionMismatch || busy || otherBusy}
-              className="flex h-10 w-10 items-center justify-center rounded-md text-[var(--brand-ink)] hover:bg-[#eff5d9] disabled:pointer-events-none disabled:opacity-40">
-              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5M12 7v5l3 2" /></svg>
-            </button>
-          </IconTooltip>
+          <SessionMenu
+            sessions={sessions}
+            active={activeSession}
+            busy={sessionActionPending || sessionSwitching}
+            disabled={conn !== "open" || historyState !== "ready" || !sessionSupported || sessionUncertain || sessionMismatch || busy || otherBusy}
+            onNew={() => void changeSession("new")}
+            onRestore={(id) => void changeSession("restore", id)}
+          />
         </div>
       </div>
 
@@ -1063,7 +1003,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
           </IconTooltip>
         </div>
         <p className="mt-1.5 px-0.5 text-[13px] text-neutral-400">
-          {ap.inputHint}{maxFileBytes !== null ? ap.inputHintFileLimit({ limit: formatBytes(ap, maxFileBytes) }) : ""}
+          {ap.inputHint}{maxFileBytes !== null ? ap.inputHintFileLimit({ limit: formatMebibytes(maxFileBytes) }) : ""}
         </p>
       </form>
     </div>

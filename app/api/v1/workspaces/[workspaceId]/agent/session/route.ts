@@ -29,8 +29,12 @@ export async function POST(request: Request, { params }: Context) {
   if (!isClientId(body.revision) || (body.action !== "new" && body.action !== "restore")) {
     return errorResponse(400, "INVALID_SESSION_ACTION", "请刷新页面后重试。", { messageKey: "agent.invalidSessionAction" });
   }
+  const sessionId = typeof body.sessionId === "string" ? body.sessionId : undefined;
+  if (body.action === "restore" && !sessionId) {
+    return errorResponse(400, "INVALID_SESSION_ACTION", "请提供要恢复的会话。", { messageKey: "agent.invalidSessionAction" });
+  }
   try {
-    return jsonResponse(await changeAgentSession(workspaceId, body.clientId, body.revision, body.action, body.confirmMigration === true));
+    return jsonResponse(await changeAgentSession(workspaceId, body.clientId, body.revision, body.action, sessionId));
   } catch (error) {
     return agentError(error, 503, "AGENT_SESSION_FAILED", "无法切换编程助手会话。", "agent.sessionFailed");
   }

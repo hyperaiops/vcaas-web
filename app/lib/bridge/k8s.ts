@@ -114,6 +114,8 @@ type PiWorker = {
 
 /** Ensure a Ready PiWorker exists for the workspace; return its endpoint + token. */
 export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal): Promise<AgentHandle> {
+  const startedAt = Date.now();
+  const phase = (name: string) => console.log(`[agent:${workspaceId}] ensurePiWorker ${name} (+${Date.now() - startedAt}ms)`);
   signal?.throwIfAborted();
   if (!isValidWorkspaceId(workspaceId)) {
     throw new K8sClientError("BAD_CONFIG", `Invalid workspace id: ${workspaceId}`);
@@ -170,7 +172,7 @@ export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal):
     const serviceName = pw?.status?.serviceName;
     if (serviceName) assertDnsLabel(serviceName, "PiWorker serviceName");
     endpoint = serviceName ? `ws://${serviceName}.${NAMESPACE}.svc:8080/v1/rpc` : undefined;
-    if (pw && isReady(pw) && endpoint && pw.status?.bearerTokenSecretRef?.name) break;
+    if (pw && isReady(pw) && endpoint && pw.status?.bearerTokenSecretRef?.name) { phase("ready"); break; }
     if (Date.now() > deadline) {
       throw new K8sClientError(
         "RECONCILE_TIMEOUT",
@@ -195,10 +197,12 @@ export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal):
     const overrideEndpoint = `${BRIDGE_URL_OVERRIDE.replace(/\/+$/, "")}/v1/rpc`;
     try {
       await ensureBridgeForward(workspaceId, serviceName);
+      phase("forward");
       // kubectl reports "Forwarding from" when the local socket binds, which
       // says nothing about the path to the pod — probe the bridge end-to-end
       // before handing the handle to template upload / agent connect.
       await probeBridge(overrideEndpoint, token);
+      phase("probe");
     } catch (err) {
       if (err instanceof PortForwardError) throw new K8sClientError("K8S", err.message);
       throw err;
@@ -376,6 +380,24 @@ export async function uploadTemplate(handle: AgentHandle, tarball: Buffer): Prom
     body: new Uint8Array(tarball),
   });
   if (!res.ok) await bridgeError(res, "无法初始化工作区模板。");
+}
+
+// --- Pi session listing (on the workspace PVC) --------------------------------
+//
+// Pi persists sessions under .pi/agent/sessions/ on the workspace volume. The
+// bridge serves them through a dedicated /v1/sessions endpoint (the generic
+// file endpoints exclude .pi — it holds agent credentials), and verifies each
+// session file's recorded cwd belongs to this workspace before listing it.
+
+export type WorkspaceSession = { id: string; startedAt: string };
+
+/** List this workspace's persisted Pi sessions, newest first (cwd-verified by
+ * the bridge). Returns [] when the volume has no sessions yet. */
+export async function listWorkspaceSessions(handle: AgentHandle): Promise<WorkspaceSession[]> {
+  const res = await bridgeFetch(handle, "/v1/sessions");
+  if (!res.ok) await bridgeError(res, "无法读取会话列表。");
+  const body = (await res.json()) as { sessions?: WorkspaceSession[] };
+  return body.sessions ?? [];
 }
 
 // --- Longhorn volume usage ---------------------------------------------------

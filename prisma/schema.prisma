@@ -11,13 +11,17 @@ datasource db {
 // and unique columns are explicitly VarChar-sized. Long free-text payloads use Text.
 
 model Workspace {
-  id        String  @id @db.VarChar(64)
-  name      String  @db.VarChar(255)
-  rootPath  String  @unique @db.VarChar(255) @map("root_path")
-  createdAt String  @db.VarChar(40) @map("created_at")
-  updatedAt String  @db.VarChar(40) @map("updated_at")
-  revision  String? @db.VarChar(64)
-  ownerId   String? @db.VarChar(64) @map("owner_id")
+  id          String  @id @db.VarChar(64)
+  name        String  @db.VarChar(255)
+  rootPath    String  @unique @db.VarChar(255) @map("root_path")
+  createdAt   String  @db.VarChar(40) @map("created_at")
+  updatedAt   String  @db.VarChar(40) @map("updated_at")
+  revision    String? @db.VarChar(64)
+  ownerId     String? @db.VarChar(64) @map("owner_id")
+  // Last agent activity (ISO string). Drives the 10-minute auto-resume window:
+  // reopening within the window reconnects with --continue, after it a fresh
+  // session starts (old sessions stay resumable from the menu).
+  lastAgentAt String? @db.VarChar(40) @map("last_agent_at")
 
   @@index([ownerId], map: "workspaces_owner")
   @@map("workspaces")

@@ -5,18 +5,28 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
-import { ensurePiWorker, deletePiWorker } from "@/app/lib/bridge/k8s";
+import { ensurePiWorker, deletePiWorker, listWorkspaceSessions } from "@/app/lib/bridge/k8s";
 import { BridgeLifecycleError } from "@/app/lib/bridge/runtime";
 import { activityDetail, activityInput, activityName, limitActivityDetails, type Activity, type ActivityInput } from "@/app/lib/bridge/activity";
+import { getWorkspace, touchWorkspaceAgentActivity } from "@/app/lib/db";
 
 export { BridgeLifecycleError };
 
-const GRACE_MS = 30_000;
+// Grace period between the last lease release and PiWorker teardown. The old
+// 30s window meant a page refresh or a brief tab switch destroyed the CR,
+// and the next open paid the full Longhorn re-attach + probe cold start
+// ("connecting forever"). Ten minutes matches the auto-resume window: within
+// it the same pod (and its warm volume) is still there.
+const GRACE_MS = 10 * 60_000;
 const FRESH_MS = 300_000;
 const TOMBSTONE_MS = 900_000; // exceeds the full accepted issuedAt window, including skew
 const CAPACITY = 10_000;
 const CONNECT_MS = Number(process.env.PI_WS_CONNECT_TIMEOUT_MS ?? "180000");
-export type AgentConnect = { endpoint: string; token: string };
+// Reopening a workspace within this window resumes the most recent Pi session
+// (--continue); outside it a fresh session starts and old sessions stay
+// resumable from the menu.
+const AUTO_RESUME_WINDOW_MS = 10 * 60_000;
+export type AgentConnect = { endpoint: string; token: string; sessionParam?: string };
 export type AgentLease = { clientId: string; issuedAt: number };
 
 type Transport = { kind: "ws"; socket: WebSocket };
@@ -40,6 +50,9 @@ type Generation = {
   revision: string; revisionReason: "initial" | "session" | "transport"; switching: boolean; switchUncertain: boolean;
   cancelled: Map<string, number>; completed: Map<string, Turn>; recent: Map<string, number>;
   pendingRpc: Map<string, PendingRpc>;
+  // The Pi session this generation runs: "new" | "continue" | a session UUID.
+  // Reconnects reuse it so a transport drop never silently changes sessions.
+  sessionChoice: string;
 };
 type Workspace = { leases: Map<string, Lease>; generation: Generation | null; cleanup: Promise<void> | null; dirty: boolean; fenced: boolean; retry?: ReturnType<typeof setTimeout> };
 const workspaces = new Map<string, Workspace>();
@@ -157,7 +170,7 @@ export async function ensureAgentSession(id: string, input: AgentLease): Promise
   }
   live(w, input.clientId);
   if (w.dirty) { release(w, l); error(503, "CLEANUP_PENDING", "Agent cleanup must succeed before starting"); }
-  if (!w.generation) w.generation = { controller: new AbortController(), connecting: null, transport: null, handle: null, busy: false, turn: null, sequence: 0, revision: randomUUID(), revisionReason: "initial", switching: false, switchUncertain: false, cancelled: new Map(), completed: new Map(), recent: new Map(), pendingRpc: new Map() };
+  if (!w.generation) w.generation = { controller: new AbortController(), connecting: null, transport: null, handle: null, busy: false, turn: null, sequence: 0, revision: randomUUID(), revisionReason: "initial", switching: false, switchUncertain: false, cancelled: new Map(), completed: new Map(), recent: new Map(), pendingRpc: new Map(), sessionChoice: "" };
   try {
     const handle = await connect(id, w, w.generation);
     live(w, input.clientId);
@@ -291,6 +304,9 @@ export async function sendPrompt(id: string, clientId: string, message: string, 
   g.completed.delete(clientId);
   g.turn = t;
   g.busy = true;
+  // Agent activity timestamp for the auto-resume window (best-effort; a missed
+  // stamp only means the window may expire early, never a wrong resume).
+  void touchWorkspaceAgentActivity(id).catch(() => {});
   publishSnapshot(w, g);
   const key = `${clientId}:${turnId}`;
   const expiry = g.cancelled.get(key);
@@ -363,23 +379,92 @@ export async function getCurrentTranscript(id: string, clientId: string) {
   if (!w) error(410, "LEASE_RELEASED", "Unknown lease");
   live(w, clientId);
   const g = w.generation;
-  if (!g) error(410, "LEASE_RELEASED", "Agent was released");
-  // Transcript projection was local-mode only (it read the pi process's
-  // session entries over the local RPC). The PiWorker WebSocket does not
-  // expose it, so history restore is unsupported.
-  return { apiVersion: "v1", supported: false as const };
+  if (!g || !g.handle) error(410, "LEASE_RELEASED", "Agent was released");
+  const sessions = await listWorkspaceSessions(g.handle).catch(() => []);
+  return {
+    apiVersion: "v1",
+    supported: true as const,
+    active: g.sessionChoice === "new" ? null : g.sessionChoice,
+    sessions,
+  };
 }
 
-export async function changeAgentSession(id: string, clientId: string, revision: string, action: "new" | "restore", _confirmMigration = false) {
+// Pi session files live at a deterministic path inside the pod — the same
+// directory the bridge's /v1/sessions scans. switch_session takes that path.
+function sessionFilePath(startedAt: string, sessionId: string): string {
+  return `/workspace/.pi/agent/sessions/--workspace--/${startedAt}_${sessionId}.jsonl`;
+}
+
+export async function changeAgentSession(id: string, clientId: string, revision: string, action: "new" | "restore", sessionId?: string) {
   const w = workspaces.get(id);
   if (!w) error(410, "LEASE_RELEASED", "Unknown lease");
   live(w, clientId);
   const g = w.generation;
   if (!g) error(410, "LEASE_RELEASED", "Agent was released");
-  // Session switching was local-mode only (new_session / switch_session RPCs
-  // against the locally spawned pi process); the PiWorker bridge has no
-  // equivalent.
-  error(501, "SESSION_UNSUPPORTED", "Session switching is unavailable");
+  if (g.busy || g.switching) error(409, "AGENT_BUSY", "Agent is already processing a request");
+  const nextChoice = action === "new" ? "new" : sessionId!;
+  let command: Record<string, unknown>;
+  if (action === "new") {
+    command = { type: "new_session" };
+  } else {
+    if (!sessionId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) {
+      error(400, "INVALID_SESSION_ID", "Invalid session id");
+    }
+    // Ownership: the bridge only lists cwd-verified sessions, so a restore
+    // target must appear there — never trust a client-supplied id blindly.
+    if (!g.handle) error(410, "LEASE_RELEASED", "Agent was released");
+    const sessions = await listWorkspaceSessions(g.handle);
+    const match = sessions.find((s) => s.id.toLowerCase() === sessionId.toLowerCase());
+    if (!match) error(404, "SESSION_NOT_FOUND", "Session not found in this workspace");
+    command = { type: "switch_session", sessionPath: sessionFilePath(match.startedAt, match.id) };
+  }
+  if (g.sessionChoice === nextChoice) {
+    return { apiVersion: "v1", switched: false as const, revision: g.revision };
+  }
+  // Switch in place over the live RPC connection: the same pod and Pi process
+  // keep running, only its session is replaced (pi 1.6.1 supports new_session
+  // / switch_session). No generation cycle, no WebSocket reconnect, no pod
+  // restart — the operation is near-instant.
+  g.switching = true;
+  publishSnapshot(w, g);
+  try {
+    const result = await rpcCommand(w, g, command);
+    const cancelled = result !== null && typeof result === "object" && (result as { cancelled?: unknown }).cancelled === true;
+    if (cancelled) return { apiVersion: "v1", switched: false as const, cancelled: true as const, revision: g.revision };
+    // After a runtime switch the live Pi session no longer matches the id we
+    // asked for (switch_session returns no new id). If the pod is later
+    // rebuilt, "continue" resumes whatever is newest on disk — closest to the
+    // user's intent. A "new" session likewise resumes the fresh one it created.
+    g.sessionChoice = "continue";
+    g.revision = randomUUID();
+    g.revisionReason = "session";
+    g.switchUncertain = false;
+    return { apiVersion: "v1", switched: true as const, revision: g.revision };
+  } finally {
+    g.switching = false;
+    publishSnapshot(w, g);
+  }
+}
+
+/** Send one RPC command and await its response frame, matching by id. Used for
+ * out-of-band control messages (session switch) that are not turn prompts. */
+function rpcCommand(w: Workspace, g: Generation, command: Record<string, unknown>): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    check(w, g);
+    const transport = g.transport;
+    if (!transport || transport.socket.readyState !== WebSocket.OPEN) {
+      reject(new BridgeLifecycleError(503, "AGENT_CLOSED", "Agent is not connected"));
+      return;
+    }
+    const id = `ctl-${randomUUID()}`;
+    const timer = setTimeout(() => {
+      if (g.pendingRpc.delete(id)) reject(new BridgeLifecycleError(503, "AGENT_TIMEOUT", "Agent did not answer in time"));
+    }, 30_000);
+    g.pendingRpc.set(id, { command: command.type as string, resolve: (data) => { clearTimeout(timer); resolve(data); }, reject: (err) => { clearTimeout(timer); reject(err); }, timer });
+    transport.socket.send(JSON.stringify({ id, ...command }), (err) => {
+      if (err && g.pendingRpc.delete(id)) { clearTimeout(timer); reject(new BridgeLifecycleError(503, "AGENT_CLOSED", "Agent connection failed")); }
+    });
+  });
 }
 
 export function subscribe(id: string, clientId: string, onFrame: (frame: string) => void, onRelease?: () => void): (() => void) | null {
@@ -417,9 +502,14 @@ function connect(id: string, w: Workspace, g: Generation): Promise<AgentConnect>
       try {
         const handle = await ensurePiWorker(id, g.controller.signal);
         check(w, g);
-        await openWebSocket(id, w, g, handle);
-        check(w, g); g.handle = handle;
-        return handle;
+        if (!g.sessionChoice) {
+          g.sessionChoice = await decideSessionChoice(id, handle, g.controller.signal);
+          check(w, g);
+        }
+        const withSession = { ...handle, sessionParam: g.sessionChoice === "new" ? undefined : g.sessionChoice };
+        await openWebSocket(id, w, g, withSession);
+        check(w, g); g.handle = withSession;
+        return withSession;
       } catch (err) {
         check(w, g);
         if (Date.now() >= deadline) throw err;
@@ -430,6 +520,25 @@ function connect(id: string, w: Workspace, g: Generation): Promise<AgentConnect>
   g.connecting = task;
   void task.then(() => { if (g.connecting === task) g.connecting = null; }, () => { if (g.connecting === task) g.connecting = null; });
   return task;
+}
+
+/** First-connect session selection: inside the 10-minute window resume the
+ * latest Pi session with --continue; outside it start fresh. Failures in the
+ * listing degrade to "new" — a broken listing must never block the agent. */
+async function decideSessionChoice(id: string, handle: AgentConnect, signal: AbortSignal): Promise<string> {
+  try {
+    const row = await getWorkspace(id);
+    signal.throwIfAborted();
+    const last = row?.lastAgentAt ? Date.parse(row.lastAgentAt) : NaN;
+    if (Number.isFinite(last) && Date.now() - last <= AUTO_RESUME_WINDOW_MS) {
+      const sessions = await listWorkspaceSessions(handle);
+      signal.throwIfAborted();
+      if (sessions.length > 0) return "continue";
+    }
+  } catch (err) {
+    console.warn(`[agent:${id}] session auto-resume check failed, starting fresh:`, err instanceof Error ? err.message : err);
+  }
+  return "new";
 }
 
 function updateActivityDetail(w: Workspace, g: Generation, t: Turn, sourceId: string, activity: Activity, args: unknown) {
@@ -580,7 +689,9 @@ function deliver(w: Workspace, g: Generation, frame: string): void {
 
 function openWebSocket(id: string, w: Workspace, g: Generation, handle: AgentConnect): Promise<void> {
   return new Promise((resolve, reject) => {
-    const url = new URL(handle.endpoint); url.searchParams.set("token", handle.token);
+    const url = new URL(handle.endpoint);
+    url.searchParams.set("token", handle.token);
+    if (handle.sessionParam) url.searchParams.set("session", handle.sessionParam);
     const ws = new WebSocket(url.toString());
     const transport: Transport = { kind: "ws", socket: ws };
     g.transport = transport;

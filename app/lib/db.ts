@@ -47,6 +47,7 @@ const workspaceFields = {
   createdAt: true,
   updatedAt: true,
   revision: true,
+  lastAgentAt: true,
 } as const;
 
 export async function listWorkspaces(ownerId: string): Promise<WorkspaceRow[]> {
@@ -108,6 +109,13 @@ export async function createWorkspace({ id, name, rootPath, ownerId }: NewWorksp
 export async function updateWorkspaceRevision(id: string, revision: string, ownerId: string): Promise<void> {
   await (await getPrisma()).workspace.updateMany({
     where: { id, ownerId }, data: { revision, updatedAt: new Date().toISOString() },
+  });
+}
+
+/** Stamp the last agent activity time (drives the auto-resume window). */
+export async function touchWorkspaceAgentActivity(id: string): Promise<void> {
+  await (await getPrisma()).workspace.updateMany({
+    where: { id }, data: { lastAgentAt: new Date().toISOString() },
   });
 }
 
