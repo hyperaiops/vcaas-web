@@ -5,7 +5,7 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
-import { ensurePiWorker, deletePiWorker, listWorkspaceSessions } from "@/app/lib/bridge/k8s";
+import { ensurePiWorker, deletePiWorker, listWorkspaceSessions, fetchSessionMessages } from "@/app/lib/bridge/k8s";
 import { BridgeLifecycleError } from "@/app/lib/bridge/runtime";
 import { activityDetail, activityInput, activityName, limitActivityDetails, type Activity, type ActivityInput } from "@/app/lib/bridge/activity";
 import { getWorkspace, touchWorkspaceAgentActivity } from "@/app/lib/db";
@@ -387,6 +387,27 @@ export async function getCurrentTranscript(id: string, clientId: string) {
     active: g.sessionChoice === "new" ? null : g.sessionChoice,
     sessions,
   };
+}
+
+/** Transcript of one persisted session. The id must appear in the cwd-verified
+ * listing, so a page can never read another workspace's history by guessing an
+ * id (the bridge double-checks the file's cwd itself). */
+export async function getSessionTranscript(id: string, clientId: string, sessionId: string) {
+  const w = workspaces.get(id);
+  if (!w) error(410, "LEASE_RELEASED", "Unknown lease");
+  live(w, clientId);
+  const g = w.generation;
+  if (!g || !g.handle) error(410, "LEASE_RELEASED", "Agent was released");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) {
+    error(400, "INVALID_SESSION_ID", "Invalid session id");
+  }
+  const sessions = await listWorkspaceSessions(g.handle);
+  if (!sessions.some((s) => s.id.toLowerCase() === sessionId.toLowerCase())) {
+    error(404, "SESSION_NOT_FOUND", "Session not found in this workspace");
+  }
+  const messages = await fetchSessionMessages(g.handle, sessionId);
+  if (messages === null) error(404, "SESSION_NOT_FOUND", "Session not found in this workspace");
+  return { apiVersion: "v1", sessionId, messages };
 }
 
 // Pi session files live at a deterministic path inside the pod — the same

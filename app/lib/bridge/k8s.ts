@@ -58,6 +58,19 @@ export type AgentHandle = {
   token: string; // bearer token for the bridge /v1/rpc
 };
 
+// Ready handles are cached briefly: the preview polls the tree every ~300ms
+// on a warm start, and each uncached ensurePiWorker costs a DB read plus two
+// K8s API reads plus (locally) a bridge probe. A stale handle is harmless —
+// the worst case is one bridge request failing against a just-replaced CR,
+// which the caller already retries.
+const HANDLE_CACHE_TTL_MS = 5_000;
+const handleCache = new Map<string, { handle: AgentHandle; expires: number; serviceName: string }>();
+
+/** Drop the cached handle for a workspace (CR deleted or replaced). */
+export function invalidateAgentHandle(workspaceId: string): void {
+  handleCache.delete(workspaceId);
+}
+
 class K8sClientError extends Error {
   code: "BAD_CONFIG" | "UNKNOWN_WORKSPACE" | "RECONCILE_TIMEOUT" | "K8S";
   constructor(code: K8sClientError["code"], message: string) {
@@ -119,6 +132,10 @@ export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal):
   signal?.throwIfAborted();
   if (!isValidWorkspaceId(workspaceId)) {
     throw new K8sClientError("BAD_CONFIG", `Invalid workspace id: ${workspaceId}`);
+  }
+  const cached = handleCache.get(workspaceId);
+  if (cached && cached.expires > Date.now()) {
+    return cached.handle;
   }
   const workspace = await getWorkspace(workspaceId);
   signal?.throwIfAborted();
@@ -208,9 +225,13 @@ export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal):
       throw err;
     }
     signal?.throwIfAborted();
-    return { endpoint: overrideEndpoint, token };
+    const handle = { endpoint: overrideEndpoint, token };
+    handleCache.set(workspaceId, { handle, expires: Date.now() + HANDLE_CACHE_TTL_MS, serviceName });
+    return handle;
   }
-  return { endpoint: endpoint!, token };
+  const handle = { endpoint: endpoint!, token };
+  handleCache.set(workspaceId, { handle, expires: Date.now() + HANDLE_CACHE_TTL_MS, serviceName: pw.status!.serviceName! });
+  return handle;
 }
 
 /** Delete the workspace's PiWorker (idempotent). The operator garbage-collects
@@ -218,6 +239,7 @@ export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal):
  * releases the local-dev port-forward if this workspace held it. */
 export async function deletePiWorker(workspaceId: string): Promise<void> {
   if (!isValidWorkspaceId(workspaceId)) return;
+  invalidateAgentHandle(workspaceId);
   const { custom } = apis();
   const worker = await safeGet(custom, workspaceId);
   if (worker) {
@@ -389,7 +411,8 @@ export async function uploadTemplate(handle: AgentHandle, tarball: Buffer): Prom
 // file endpoints exclude .pi — it holds agent credentials), and verifies each
 // session file's recorded cwd belongs to this workspace before listing it.
 
-export type WorkspaceSession = { id: string; startedAt: string };
+export type WorkspaceSession = { id: string; startedAt: string; summary?: string };
+export type SessionTranscriptMessage = { role: "user" | "assistant"; text: string };
 
 /** List this workspace's persisted Pi sessions, newest first (cwd-verified by
  * the bridge). Returns [] when the volume has no sessions yet. */
@@ -398,6 +421,16 @@ export async function listWorkspaceSessions(handle: AgentHandle): Promise<Worksp
   if (!res.ok) await bridgeError(res, "无法读取会话列表。");
   const body = (await res.json()) as { sessions?: WorkspaceSession[] };
   return body.sessions ?? [];
+}
+
+/** Read one session's user/assistant transcript (cwd-verified by the bridge;
+ * a foreign or missing session returns null). */
+export async function fetchSessionMessages(handle: AgentHandle, sessionId: string): Promise<SessionTranscriptMessage[] | null> {
+  const res = await bridgeFetch(handle, `/v1/sessions/${encodeURIComponent(sessionId)}`);
+  if (res.status === 404) return null;
+  if (!res.ok) await bridgeError(res, "无法读取会话内容。");
+  const body = (await res.json()) as { messages?: SessionTranscriptMessage[] };
+  return body.messages ?? [];
 }
 
 // --- Longhorn volume usage ---------------------------------------------------

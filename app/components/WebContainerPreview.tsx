@@ -216,8 +216,12 @@ export default function WebContainerPreview({ workspaceId: workspaceIdProp }: Pr
       // created (the bridge unpacks the template tar.gz onto the agent volume).
       // Poll the tree until real files appear so we never mount an empty
       // workspace — that would start the preview against a blank project.
+      // Start polling aggressively (300ms) and back off to 1.5s: a warm volume
+      // answers in the first few hundred ms, a cold Longhorn attach takes tens
+      // of seconds — the user should not wait a full 1.5s for the fast case.
       const deadline = Date.now() + 60_000;
       let tree: TreeResponse | null = null;
+      let delay = 300;
       for (;;) {
         tree = await fetchTree();
         if (cancelled) return;
@@ -225,7 +229,8 @@ export default function WebContainerPreview({ workspaceId: workspaceIdProp }: Pr
         if (Date.now() > deadline) {
           throw new Error("workspace files did not become available in time");
         }
-        await new Promise((resolve) => setTimeout(resolve, 1500));
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay = Math.min(delay * 2, 1500);
       }
       if (cancelled) return;
       await wc.mount(toFileSystemTree(tree.root));

@@ -1,5 +1,5 @@
 import { requireOwnedWorkspace } from "@/app/lib/auth/access";
-import { changeAgentSession, getCurrentTranscript } from "@/app/lib/bridge/session";
+import { changeAgentSession, getCurrentTranscript, getSessionTranscript } from "@/app/lib/bridge/session";
 import { jsonResponse, errorResponse } from "@/app/lib/workspace/api-helpers";
 import { agentError, isClientId, readAgentBody } from "../lease";
 
@@ -13,7 +13,11 @@ export async function GET(request: Request, { params }: Context) {
   if (!auth.ok) return auth.response;
   const clientId = new URL(request.url).searchParams.get("clientId");
   if (!isClientId(clientId)) return errorResponse(400, "INVALID_AGENT_LEASE", "请提供有效的页面租约。", { messageKey: "agent.invalidLease" });
+  const sessionId = new URL(request.url).searchParams.get("sessionId");
   try {
+    if (sessionId) {
+      return jsonResponse(await getSessionTranscript(workspaceId, clientId, sessionId));
+    }
     return jsonResponse(await getCurrentTranscript(workspaceId, clientId));
   } catch (error) {
     return agentError(error, 503, "AGENT_HISTORY_FAILED", "无法读取编程助手会话。", "agent.historyFailed");

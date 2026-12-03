@@ -226,6 +226,8 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
   // `ap` = agentPanel catalog. (Message-map callbacks shadow `m` below.)
   const ap = i18n.agentPanel;
   const [messages, setMessages] = useState<Message[]>([welcome]);
+  const messagesRef = useRef<Message[]>(messages);
+  useEffect(() => { messagesRef.current = messages; }, [messages]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [otherBusy, setOtherBusy] = useState(false);
@@ -318,6 +320,27 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
       }
     }
 
+    async function loadSessionTranscript(lease: Activation, sessionId: string): Promise<Message[]> {
+      try {
+        const res = await authenticatedFetch(
+          `${agentBase(wid)}/session?clientId=${encodeURIComponent(lease.clientId)}&sessionId=${encodeURIComponent(sessionId)}`,
+          { cache: "no-store", signal: lease.controller.signal },
+        );
+        if (!res.ok) return [];
+        const body: unknown = await res.json();
+        if (!body || typeof body !== "object" || !("messages" in body) || !Array.isArray(body.messages)) return [];
+        const out: Message[] = [];
+        for (const item of body.messages) {
+          if (!item || typeof item !== "object" || !("role" in item) || !("text" in item)) continue;
+          if ((item.role !== "user" && item.role !== "agent" && item.role !== "assistant") || typeof item.text !== "string") continue;
+          out.push({ id: idRef.current++, role: item.role === "user" ? "user" : "agent", text: item.text });
+        }
+        return out.length > 0 ? out : [];
+      } catch {
+        return [];
+      }
+    }
+
     async function loadHistory(lease: Activation) {
       const current = () => !lease.released && activeRef.current === lease;
       if (!current() || !lease.ready || lease.historyReady || lease.historyLoading) return;
@@ -337,12 +360,25 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
           setActiveSession(null);
         } else {
           setSessionSupported(true);
-          setActiveSession("active" in body && typeof body.active === "string" ? body.active : null);
+          const active = "active" in body && typeof body.active === "string" ? body.active : null;
+          setActiveSession(active);
           const raw = "sessions" in body && Array.isArray(body.sessions) ? body.sessions : [];
           setSessions(raw.flatMap((item: unknown) => {
             if (!item || typeof item !== "object" || !("id" in item) || typeof item.id !== "string") return [];
-            return [{ id: item.id, startedAt: "startedAt" in item && typeof item.startedAt === "string" ? item.startedAt : "" }];
+            return [{
+              id: item.id,
+              startedAt: "startedAt" in item && typeof item.startedAt === "string" ? item.startedAt : "",
+              summary: "summary" in item && typeof item.summary === "string" ? item.summary : undefined,
+            }];
           }));
+          // A restored session replays its transcript into the chat so the
+          // window shows the conversation, not an empty panel. Only when the
+          // server reports an active resumed session; a fresh one keeps the
+          // welcome message.
+          if (active && active !== "new" && messagesRef.current.length <= 1) {
+            const history = await loadSessionTranscript(lease, active);
+            if (current() && history.length > 0) setMessages(history);
+          }
         }
         lease.historyReady = true;
         setHistoryState("ready");
@@ -995,7 +1031,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
             <button
               type="submit"
               aria-label={ap.actionSend}
-              disabled={busy || otherBusy || sessionSwitching || sessionActionPending || sessionUncertain || sessionMismatch || historyState !== "ready" || !input.trim() || conn !== "open" || attachments.some((a) => a.status !== "ready")}
+              disabled={busy || otherBusy || sessionSwitching || sessionActionPending || sessionUncertain || sessionMismatch || !input.trim() || conn !== "open" || attachments.some((a) => a.status !== "ready")}
               className="brand-button h-9 w-9 shrink-0 p-0 disabled:pointer-events-none"
             >
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6" /></svg>

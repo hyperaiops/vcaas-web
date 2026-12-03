@@ -45,8 +45,10 @@ export default function WorkspaceEditor({ userName, canLogout = true }: { userNa
     return () => window.removeEventListener("resize", check);
   }, []);
 
-  // Verify the workspace exists before rendering the editor; redirect to the
-  // dashboard if it was deleted or the id is bogus.
+  // Fetch the manifest in the background for its limits only. The panels
+  // render immediately — the server component already verified ownership, and
+  // the manifest call may block on PiWorker startup for tens of seconds, which
+  // must not hold the whole editor hostage.
   useEffect(() => {
     if (!workspaceId) return;
     let cancelled = false;
@@ -66,7 +68,7 @@ export default function WorkspaceEditor({ userName, canLogout = true }: { userNa
         setMaxFileBytes(Number.isSafeInteger(limit) && limit > 0 ? limit : null);
         setStatus("ready");
       } catch {
-        if (!cancelled) setStatus("missing");
+        if (!cancelled) setStatus("ready"); // limits fall back to server-side enforcement
       }
     })();
     return () => {
@@ -106,33 +108,26 @@ export default function WorkspaceEditor({ userName, canLogout = true }: { userNa
         <UserMenu name={userName} canLogout={canLogout} />
       </header>
 
-      {status === "loading" ? (
-        <div className="flex flex-1 items-center justify-center text-sm text-neutral-400">
-          <div className="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-[#d9dccf] border-t-[var(--brand-purple)] motion-reduce:animate-none" />
-          {m.editor.loadingWorkspace}
-        </div>
-      ) : (
-        /* Desktop: 1/3 chat and 2/3 preview; mobile: equal stacked panels. */
-        <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-          <section
-            className="min-h-0 min-w-0 flex-1 overflow-hidden lg:flex-none"
-            style={isDesktop ? { width: "33.33%" } : undefined}
-          >
-            <AgentPanel workspaceId={workspaceId} maxFileBytes={maxFileBytes} />
-          </section>
+      {/* Desktop: 1/3 chat and 2/3 preview; mobile: equal stacked panels. */}
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+        <section
+          className="min-h-0 min-w-0 flex-1 overflow-hidden lg:flex-none"
+          style={isDesktop ? { width: "33.33%" } : undefined}
+        >
+          <AgentPanel workspaceId={workspaceId} maxFileBytes={maxFileBytes} />
+        </section>
 
-          {/* Visual divider — fixed, not draggable */}
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            className="hidden w-1 shrink-0 bg-[#e1e7d4] lg:block"
-          />
+        {/* Visual divider — fixed, not draggable */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          className="hidden w-1 shrink-0 bg-[#e1e7d4] lg:block"
+        />
 
-          <section className="min-h-0 min-w-0 flex-1 border-t border-[var(--brand-line)] lg:border-t-0">
-            <WebContainerPreview workspaceId={workspaceId} />
-          </section>
-        </div>
-      )}
+        <section className="min-h-0 min-w-0 flex-1 border-t border-[var(--brand-line)] lg:border-t-0">
+          <WebContainerPreview workspaceId={workspaceId} />
+        </section>
+      </div>
     </div>
   );
 }

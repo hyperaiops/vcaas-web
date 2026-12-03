@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useMessages } from "@/app/lib/i18n/context";
 import type { Messages } from "@/app/lib/i18n/messages";
 
-export type SessionInfo = { id: string; startedAt: string };
+export type SessionInfo = { id: string; startedAt: string; summary?: string };
 
 type Props = {
   sessions: SessionInfo[];
@@ -48,13 +48,13 @@ export default function SessionMenu({ sessions, active, busy, disabled, onNew, o
     <>
       <MenuItem label={sm.newSession} onClick={pick(onNew)} disabled={busy} />
       {canRestoreLatest && (
-        <MenuItem label={sm.restoreLatest({ time: relativeTime(latest.startedAt, m) })} onClick={pick(() => onRestore(latest.id))} disabled={busy} />
+        <MenuItem label={sm.restoreLatest({ time: relativeTime(latest.startedAt, m) })} detail={latest.summary} onClick={pick(() => onRestore(latest.id))} disabled={busy} />
       )}
       {history.length > 0 && (
         <div className="border-t border-[var(--brand-line)] pt-1" role="group" aria-label={sm.historyLabel}>
           <p className="px-3 pb-1 pt-1.5 text-xs text-[var(--brand-muted)]">{sm.historyLabel}</p>
           {history.map((s) => (
-            <MenuItem key={s.id} label={sm.restoreOne({ time: relativeTime(s.startedAt, m) })} onClick={pick(() => onRestore(s.id))} disabled={busy} indent />
+            <MenuItem key={s.id} label={s.summary || sm.restoreOne({ time: relativeTime(s.startedAt, m) })} detail={s.summary ? relativeTime(s.startedAt, m) : undefined} onClick={pick(() => onRestore(s.id))} disabled={busy} indent />
           ))}
         </div>
       )}
@@ -96,16 +96,17 @@ export default function SessionMenu({ sessions, active, busy, disabled, onNew, o
   );
 }
 
-function MenuItem({ label, onClick, disabled, indent }: { label: string; onClick: () => void; disabled?: boolean; indent?: boolean }) {
+function MenuItem({ label, detail, onClick, disabled, indent }: { label: string; detail?: string; onClick: () => void; disabled?: boolean; indent?: boolean }) {
   return (
     <button
       type="button"
       role="menuitem"
       onClick={onClick}
       disabled={disabled}
-      className={`flex w-full items-center rounded-md px-3 py-2.5 text-left text-sm text-[var(--brand-ink)] hover:bg-[#eff5d9] disabled:opacity-40 ${indent ? "pl-5" : ""}`}
+      className={`flex w-full flex-col items-start rounded-md px-3 py-2.5 text-left hover:bg-[#eff5d9] disabled:opacity-40 ${indent ? "pl-5" : ""}`}
     >
-      {label}
+      <span className="w-full truncate text-sm text-[var(--brand-ink)]">{label}</span>
+      {detail && <span className="w-full truncate text-xs text-[var(--brand-muted)]">{detail}</span>}
     </button>
   );
 }
