@@ -105,7 +105,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: webcontainer
-          image: ccr.ccs.tencentyun.com/vcaas/platform:release-20261202-2352
+          image: ccr.ccs.tencentyun.com/vcaas/platform:v0.3.5
           imagePullPolicy: IfNotPresent
           workingDir: /app
           ports:

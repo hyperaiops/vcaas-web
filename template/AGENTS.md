@@ -1,4 +1,4 @@
-# Workspace agent instructions
+db# Workspace agent instructions
 
 This is a Next.js workspace scaffolded by the Web IDE, not the IDE host itself.
 
