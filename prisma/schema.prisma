@@ -33,6 +33,20 @@ model WorkspaceId {
   @@map("workspace_ids")
 }
 
+// Summary shown in the workspace's session menu. The Pi JSONL file remains the
+// source of truth for history; this table is a metadata index, not a transcript.
+model AgentSession {
+  workspaceId  String @db.VarChar(64) @map("workspace_id")
+  sessionId    String @db.VarChar(64) @map("session_id")
+  summary      String @db.VarChar(255)
+  createdAt    String @db.VarChar(40) @map("created_at")
+  lastActiveAt String @db.VarChar(40) @map("last_active_at")
+
+  @@id([workspaceId, sessionId])
+  @@index([workspaceId, lastActiveAt], map: "agent_sessions_workspace_idx")
+  @@map("agent_sessions")
+}
+
 model AuthUser {
   id       String        @id @db.VarChar(64)
   issuer   String        @db.VarChar(255)

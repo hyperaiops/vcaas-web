@@ -44,16 +44,19 @@ export default function WorkspaceCard({ workspace, onDelete, deleting }: Props) 
           <h3 className="truncate text-lg font-bold tracking-tight text-[var(--brand-ink)]">{workspace.name}</h3>
           <p className="mt-1 truncate font-mono text-xs text-[#81877a]">{workspace.id}</p>
         </div>
-        <span
-          className={`mt-1 h-2 w-2 shrink-0 rounded-full ${workspace.revision ? "bg-[#799b39]" : "bg-neutral-300"}`}
-          title={workspace.revision ? C.hasFiles : C.noFiles}
-        />
+        <span className="mt-1 flex shrink-0 items-center gap-1.5" title={C.cloudComputer}>
+          <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className={workspace.cloudComputer === "on" ? "text-[#799b39]" : "text-neutral-400"}>
+            <rect x="3" y="4" width="18" height="12" rx="2" /><path d="M8 20h8M12 16v4M7 8l2 2-2 2M11 12h3" />
+          </svg>
+          <span className={`h-2 w-2 rounded-full ${workspace.cloudComputer === "on" ? "bg-[#799b39]" : workspace.cloudComputer === "starting" || workspace.cloudComputer === "stopping" ? "animate-pulse bg-amber-500 motion-reduce:animate-none" : workspace.cloudComputer === "unknown" ? "bg-neutral-300" : "bg-neutral-400"}`} />
+          <span className="text-[11px] text-[var(--brand-muted)]">{C.cloudName} · {{ on: C.cloudOn, off: C.cloudOff, starting: C.cloudStarting, stopping: C.cloudStopping, unknown: C.cloudUnknown }[workspace.cloudComputer]}</span>
+        </span>
       </div>
 
       <dl className="mt-5 space-y-1.5 border-t border-[#ebede5] pt-4 text-[13px] text-[var(--brand-muted)]">
         <div className="flex justify-between gap-2">
           <dt className="text-neutral-400">{C.status}</dt>
-          <dd className="truncate">{workspace.revision ? C.statusReady : C.noFiles}</dd>
+          <dd className="truncate">{workspace.revision ? C.hasFiles : C.noFiles}</dd>
         </div>
         <div className="flex justify-between gap-2">
           <dt className="text-neutral-400">{C.disk}</dt>

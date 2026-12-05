@@ -19,6 +19,10 @@ rules:
   - apiGroups: [ubi.pi.dev]
     resources: [piworkers]
     verbs: [get, create, delete]
+  # Verify the live workload instead of relying on a stale PiWorker Ready flag.
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get]
   # PiWorker creates bearer-token Secrets with generated names.
   - apiGroups: [""]
     resources: [secrets]

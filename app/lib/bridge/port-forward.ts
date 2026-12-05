@@ -53,6 +53,13 @@ if (OVERRIDE && !TARGET) {
 type ActiveForward = { child: ChildProcess; workspaceId: string; serviceName: string };
 let active: ActiveForward | null = null;
 
+// Best-effort cleanup when the dev server exits; an orphaned kubectl would
+// hold the port and trip the in-use check on the next start.
+process.once("exit", () => {
+  const child = active?.child;
+  if (child && child.exitCode === null) child.kill("SIGTERM");
+});
+
 // Serialize ensure/release: tree polling and agent connect can call
 // ensurePiWorker concurrently, and a kill+respawn must not interleave.
 let queue: Promise<void> = Promise.resolve();
@@ -62,11 +69,13 @@ function enqueue<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-// Best-effort cleanup when the dev server exits; an orphaned kubectl would
-// hold the port and trip the in-use check on the next start.
-process.once("exit", () => {
-  active?.child.kill("SIGTERM");
-});
+/** True only while this process owns a live forward for the given workspace
+ * and Service. Used by the short-lived handle cache: after a release, a module
+ * reload, or kubectl exiting, a cached handle must not bypass re-establishment. */
+export function isBridgeForwardActive(workspaceId: string, serviceName: string): boolean {
+  return !!active && active.workspaceId === workspaceId && active.serviceName === serviceName &&
+    active.child.exitCode === null && !active.child.killed;
+}
 
 /** Ensure a live forward to the workspace's Service (no-op unless the
  * override is configured). Idempotent while the Service name is unchanged;

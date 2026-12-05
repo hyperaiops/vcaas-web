@@ -2,11 +2,14 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { authenticatedFetch } from "@/app/lib/auth/client";
+import { parseTranscriptMessages } from "@/app/lib/bridge/transcript";
+import { summarizeSessionPrompt } from "@/app/lib/bridge/session-metadata";
 import { MAX_COMMAND_BYTES, MAX_PATH_BYTES, MAX_TURN_DETAIL_BYTES, type Activity, type ActivityMetrics } from "@/app/lib/bridge/activity-types";
 import { useMessages } from "@/app/lib/i18n/context";
 import type { Messages } from "@/app/lib/i18n/messages";
 import IconTooltip from "./IconTooltip";
 import SessionMenu, { type SessionInfo } from "./SessionMenu";
+import AgentBootScreen from "./AgentBootScreen";
 
 type TurnPhase = "running" | "retrying" | "compacting" | "stopping" | "uncertain" | "done" | "stopped" | "failed";
 type Message = {
@@ -30,14 +33,24 @@ type Message = {
 };
 
 type TurnSnapshot = { id: string; text: string; phase: TurnPhase; activities: Activity[]; truncated?: boolean };
+type AgentStage = "provisioning" | "connecting" | "resuming" | "ready";
 type PiEvent =
-  | { type: "turn_snapshot"; version: 1; sequence: number; busy: boolean; revision: string; revisionReason?: "initial" | "session" | "transport"; switching: boolean; uncertain: boolean; otherTurnLatest?: boolean; turn?: TurnSnapshot }
+  | { type: "turn_snapshot"; version: 1; sequence: number; busy: boolean; revision: string; revisionReason?: "initial" | "session" | "transport"; switching: boolean; uncertain: boolean; otherTurnLatest?: boolean; stage?: AgentStage; turn?: TurnSnapshot }
   | { type: "turn_event"; version: 1; sequence: number; turnId: string; event:
       | { kind: "text"; delta: string }
       | { kind: "phase"; phase: TurnPhase }
       | { kind: "activity"; activity: Activity } };
 
 const isFinished = (phase: TurnPhase) => phase === "done" || phase === "stopped" || phase === "failed";
+
+function stageLabel(m: Messages["agentPanel"], stage: AgentStage): string {
+  switch (stage) {
+    case "provisioning": return m.stageProvisioning;
+    case "connecting": return m.stageConnecting;
+    case "resuming": return m.stageResuming;
+    case "ready": return m.stageReady;
+  }
+}
 
 type AgentPanelKey = { [K in keyof Messages["agentPanel"]]: Messages["agentPanel"][K] extends string | ((...args: never[]) => string) ? K : never }[keyof Messages["agentPanel"]];
 
@@ -193,10 +206,13 @@ type Activation = {
   cancelPending: boolean;
   historyReady: boolean;
   historyLoading: boolean;
+  transcriptRevision: string | null;
   historySupported: boolean | null;
   serverBusy: boolean;
   draft: { text: string; attachments: PendingAttachment[] } | null;
   readyTimer?: ReturnType<typeof setTimeout>;
+  heartbeatTimer?: ReturnType<typeof setInterval>;
+  refreshHistory?: () => void;
   controller: AbortController;
   sse: EventSource | null;
 };
@@ -226,14 +242,13 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
   // `ap` = agentPanel catalog. (Message-map callbacks shadow `m` below.)
   const ap = i18n.agentPanel;
   const [messages, setMessages] = useState<Message[]>([welcome]);
-  const messagesRef = useRef<Message[]>(messages);
-  useEffect(() => { messagesRef.current = messages; }, [messages]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [otherBusy, setOtherBusy] = useState(false);
   const [phase, setPhase] = useState<TurnPhase>("running");
   const [stopping, setStopping] = useState(false);
   const [conn, setConn] = useState<ConnState>("connecting");
+  const [agentStage, setAgentStage] = useState<AgentStage>("provisioning");
   const [historyState, setHistoryState] = useState<"loading" | "ready" | "error">("loading");
   const [sessionSupported, setSessionSupported] = useState(false);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
@@ -298,6 +313,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
       lease.released = true;
       lease.ready = false;
       if (lease.readyTimer) clearTimeout(lease.readyTimer);
+      if (lease.heartbeatTimer) clearInterval(lease.heartbeatTimer);
       lease.controller.abort();
       if (lease.sse) {
         lease.sse.onmessage = null;
@@ -321,29 +337,22 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
     }
 
     async function loadSessionTranscript(lease: Activation, sessionId: string): Promise<Message[]> {
-      try {
-        const res = await authenticatedFetch(
-          `${agentBase(wid)}/session?clientId=${encodeURIComponent(lease.clientId)}&sessionId=${encodeURIComponent(sessionId)}`,
-          { cache: "no-store", signal: lease.controller.signal },
-        );
-        if (!res.ok) return [];
-        const body: unknown = await res.json();
-        if (!body || typeof body !== "object" || !("messages" in body) || !Array.isArray(body.messages)) return [];
-        const out: Message[] = [];
-        for (const item of body.messages) {
-          if (!item || typeof item !== "object" || !("role" in item) || !("text" in item)) continue;
-          if ((item.role !== "user" && item.role !== "agent" && item.role !== "assistant") || typeof item.text !== "string") continue;
-          out.push({ id: idRef.current++, role: item.role === "user" ? "user" : "agent", text: item.text });
-        }
-        return out.length > 0 ? out : [];
-      } catch {
-        return [];
-      }
+      const res = await authenticatedFetch(
+        `${agentBase(wid)}/session?clientId=${encodeURIComponent(lease.clientId)}&sessionId=${encodeURIComponent(sessionId)}`,
+        { cache: "no-store", signal: lease.controller.signal },
+      );
+      if (!res.ok) throw new Error(`Session transcript request failed (${res.status})`);
+      const body: unknown = await res.json();
+      if (!body || typeof body !== "object" || !("messages" in body)) throw new Error("Invalid session transcript");
+      return parseTranscriptMessages(body.messages).map<Message>((message) => ({
+        id: idRef.current++, role: message.role === "user" ? "user" : "agent", text: message.text,
+      }));
     }
 
-    async function loadHistory(lease: Activation) {
-      const current = () => !lease.released && activeRef.current === lease;
-      if (!current() || !lease.ready || lease.historyReady || lease.historyLoading) return;
+    async function loadHistory(lease: Activation, refresh = false) {
+      const revision = lease.revision;
+      const current = () => !lease.released && activeRef.current === lease && lease.revision === revision;
+      if (!current() || !lease.ready || (lease.historyReady && !refresh) || lease.historyLoading) return;
       lease.historyLoading = true;
       try {
         const res = await authenticatedFetch(`${agentBase(wid)}/session?clientId=${encodeURIComponent(lease.clientId)}`, {
@@ -354,6 +363,8 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
         const body: unknown = await res.json();
         if (!current()) return;
         if (!body || typeof body !== "object" || !("supported" in body)) throw new Error("invalid session response");
+        if ("revision" in body && body.revision !== revision) return;
+        lease.historySupported = body.supported === true;
         if (body.supported !== true) {
           setSessionSupported(false);
           setSessions([]);
@@ -363,35 +374,47 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
           const active = "active" in body && typeof body.active === "string" ? body.active : null;
           setActiveSession(active);
           const raw = "sessions" in body && Array.isArray(body.sessions) ? body.sessions : [];
-          setSessions(raw.flatMap((item: unknown) => {
+          setSessions((previous) => raw.flatMap((item: unknown) => {
             if (!item || typeof item !== "object" || !("id" in item) || typeof item.id !== "string") return [];
+            const sessionId = item.id;
             return [{
-              id: item.id,
+              id: sessionId,
               startedAt: "startedAt" in item && typeof item.startedAt === "string" ? item.startedAt : "",
-              summary: "summary" in item && typeof item.summary === "string" ? item.summary : undefined,
+              summary: ("summary" in item && typeof item.summary === "string" ? item.summary.trim() : "") ||
+                previous.find((session) => session.id.toLowerCase() === sessionId.toLowerCase())?.summary,
             }];
           }));
-          // A restored session replays its transcript into the chat so the
-          // window shows the conversation, not an empty panel. Only when the
-          // server reports an active resumed session; a fresh one keeps the
-          // welcome message.
-          if (active && active !== "new" && messagesRef.current.length <= 1) {
-            const history = await loadSessionTranscript(lease, active);
-            if (current() && history.length > 0) setMessages(history);
+          // Replay once per session revision, independent of the previous
+          // conversation's length or when React commits its reset to welcome.
+          const resumeId = "resumeSessionId" in body && typeof body.resumeSessionId === "string" ? body.resumeSessionId : null;
+          if (resumeId && lease.transcriptRevision !== revision && !sessionMismatchRef.current) {
+            const history = await loadSessionTranscript(lease, resumeId);
+            if (!current()) return;
+            const restored = history.length > 0 ? history : [welcome];
+            setMessages(restored);
+            const summary = summarizeSessionPrompt(history.find((message) => message.role === "user")?.text ?? "");
+            if (summary) setSessions((previous) => previous.map((session) => session.id.toLowerCase() === resumeId.toLowerCase() && !session.summary ? { ...session, summary } : session));
+            lease.transcriptRevision = revision;
           }
         }
         lease.historyReady = true;
         setHistoryState("ready");
       } catch {
-        if (current()) setHistoryState("error");
+        if (current() && !lease.historyReady) setHistoryState("error");
       } finally {
         lease.historyLoading = false;
+        // A switch can invalidate a request while the next snapshot is waiting
+        // on this single-flight. Start the new revision instead of dropping it.
+        if (!lease.released && activeRef.current === lease && lease.revision !== revision && !lease.historyReady) {
+          void loadHistory(lease);
+        }
       }
     }
 
     async function connect(lease: Activation) {
       const current = () => !lease.released && activeRef.current === lease;
       setConn("connecting");
+      setAgentStage("provisioning");
       try {
         // Open the server-side agent ws (also ensures the PiWorker CR is Ready).
         const res = await authenticatedFetch(`${agentBase(wid)}/start`, {
@@ -425,6 +448,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
           }
           if (!event || typeof event !== "object" || event.version !== 1 || !Number.isSafeInteger(event.sequence)) return;
           if (event.type === "turn_snapshot") {
+            if (event.stage) setAgentStage(event.stage);
             if (event.sequence < lease.sequence || typeof event.revision !== "string") return;
             if (lease.revision !== null && lease.revision !== event.revision) {
               const initiatedHere = lease.sessionActionRevision === lease.revision;
@@ -484,7 +508,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
             }
             const ownedSnapshot = !!turn && (turn.id === lease.turnId || turn.id === lease.lastTurnId) &&
               typeof turn.text === "string" && snapshotActivities !== undefined;
-            if (!event.busy && !lease.historyReady) {
+            if (!event.busy && !event.switching && !event.uncertain && !lease.historyReady) {
               if (ownedSnapshot && event.otherTurnLatest !== true) {
                 lease.historyReady = true;
                 setHistoryState("ready");
@@ -585,12 +609,13 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
       activation = {
         clientId: crypto.randomUUID(), issuedAt: Date.now(), workspaceId: wid,
         released: false, ready: false, streamingId: null, turnId: null, lastTurnId: retainedTurnRef.current,
-        sequence: -1, revision: null, sessionActionPending: false, sessionActionRevision: null, cancelPending: false, historyReady: false, historyLoading: false, historySupported: null, serverBusy: false,
+        sequence: -1, revision: null, sessionActionPending: false, sessionActionRevision: null, cancelPending: false, historyReady: false, historyLoading: false, transcriptRevision: null, historySupported: null, serverBusy: false,
         draft: null, controller: new AbortController(), sse: null,
       };
       activeRef.current = activation;
       setHistoryState("loading");
       setSessionSupported(false);
+      setAgentStage("provisioning");
       setSessions([]);
       setActiveSession(null);
       setSessionSwitching(false);
@@ -603,6 +628,12 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
       setStopping(false);
       setPhase("running");
       setMessages((prev) => prev.map((m) => m.streaming ? { ...m, streaming: false } : m));
+      // The preview's polling is not guaranteed while this panel is visible;
+      // keep a cheap heartbeat so network loss is observed by the watchdog.
+      activation.refreshHistory = () => { void loadHistory(activation, true); };
+      activation.heartbeatTimer = setInterval(() => {
+        if (!activation.released) activation.refreshHistory?.();
+      }, 20_000);
       void connect(activation);
     }
     const onPageHide = () => release(activation);
@@ -757,15 +788,12 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
         else if (code === "AGENT_BUSY") setSessionNotice("noticeSessionChanged");
         else setSessionNotice("noticeSessionSwitchFailed");
         if (res.status >= 500) { lease.historyReady = false; setSessionUncertain(true); }
-      } else {
-        // Reflect the switch locally; the next connect already runs the new session.
-        setActiveSession(action === "new" ? null : sessionId ?? null);
-        if (action === "new") setMessages([welcome]);
-        lease.historyReady = false;
-        setHistoryState("loading");
-        // A session switch restarts the agent connection; history listing
-        // refreshes once the SSE snapshot marks the lease ready again.
+      } else if (body.switched !== true) {
+        lease.sessionActionRevision = null;
       }
+      // A successful in-place switch publishes its revision over SSE. That
+      // snapshot owns the reset and transcript load; a late HTTP response must
+      // not put an already-restored conversation back into loading.
     } catch {
       lease.sessionActionRevision = null;
       if (!lease.released && activeRef.current === lease) {
@@ -820,14 +848,15 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
   return (
     <div className="flex h-full flex-col bg-[#fffefa]">
       {/* Panel header */}
-      <div className="flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--brand-line)] bg-[var(--brand-paper)] px-4">
+      <div className="relative flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--brand-line)] bg-[var(--brand-paper)] px-4">
         <span className="flex shrink-0 items-center gap-2 whitespace-nowrap text-sm font-bold text-[var(--brand-ink)]">
           <span className="grid h-7 w-7 place-items-center rounded-md bg-[var(--brand-lime)] text-base" aria-hidden="true">✳</span>{ap.title}
         </span>
         <div className="flex min-w-0 items-center gap-1.5">
-          <span role="status" aria-live="polite" title={statusLabel} className="flex min-w-0 items-center gap-1.5 rounded-full border border-[#dce3d3] bg-white px-2.5 py-1 text-xs text-[var(--brand-muted)]">
+          <span role="status" aria-live="polite" title={statusLabel} className={`relative flex min-w-0 items-center gap-1.5 overflow-hidden rounded-full border px-2.5 py-1 text-xs ${conn === "open" && !busy && historyState === "ready" ? "border-[#b9cb91] bg-[#eff7dc] text-[#526a36] shadow-[0_0_0_3px_rgba(121,155,57,0.08)]" : "border-[#dce3d3] bg-white text-[var(--brand-muted)]"}`}>
+            {conn === "open" && !busy && historyState === "ready" && <span aria-hidden="true" className="absolute inset-y-0 -left-1/2 w-1/2 animate-pulse bg-gradient-to-r from-transparent via-white/60 to-transparent motion-reduce:animate-none" />}
             <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
-            <span className="truncate">{statusLabel}</span>
+            <span className="relative truncate">{statusLabel}</span>
           </span>
           {quota && quota.usedBytes !== null && (
             <span
@@ -846,11 +875,27 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
             disabled={conn !== "open" || historyState !== "ready" || !sessionSupported || sessionUncertain || sessionMismatch || busy || otherBusy}
             onNew={() => void changeSession("new")}
             onRestore={(id) => void changeSession("restore", id)}
+            onOpen={() => activeRef.current?.refreshHistory?.()}
           />
         </div>
+        {(conn === "connecting" || (conn === "open" && (sessionSwitching || sessionActionPending || historyState === "loading"))) && (
+          <div className="pointer-events-none absolute inset-x-4 bottom-0 translate-y-full pt-2">
+            <div className="flex items-center gap-2 text-xs text-[var(--brand-muted)]" role="status" aria-live="polite">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500 motion-reduce:animate-none" />
+              <span className="truncate">{stageLabel(ap, conn === "open" && historyState === "loading" ? "resuming" : agentStage)}</span>
+            </div>
+            <div className="mt-1 h-0.5 overflow-hidden rounded-full bg-[#e6ebdb]">
+              <div className="h-full w-1/3 animate-pulse rounded-full bg-[#799b39] motion-reduce:animate-none" />
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Messages */}
+      {/* Messages stay hidden until the agent is connected and its history is
+        ready; the startup scene owns the whole chat area, not the input. */}
+      {(conn === "connecting" || (conn === "open" && historyState === "loading")) ? (
+        <AgentBootScreen stage={conn === "open" && historyState === "loading" ? "resuming" : agentStage} />
+      ) : (
       <div
         ref={scrollRef}
         onScroll={(event) => {
@@ -921,6 +966,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
           </div>;
         })}
       </div>
+      )}
 
       {/* Input */}
       <form

@@ -7,7 +7,9 @@
     "build": "prisma generate && node scripts/prepare-monaco.mjs && next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --conditions=react-server --import tsx --test tests/*.test.ts"
+    "test": "node --env-file-if-exists=.env.test --conditions=react-server --import tsx --test --test-concurrency=1 tests/*.test.ts",
+    "test:system": "node --env-file-if-exists=.env.test --conditions=react-server --import tsx --test tests/system.test.ts",
+    "test:db": "node --env-file-if-exists=.env.test --conditions=react-server --import tsx --test tests/mysql-migration.test.ts"
   },
   "dependencies": {
     "@kubernetes/client-node": "^0.22.3",

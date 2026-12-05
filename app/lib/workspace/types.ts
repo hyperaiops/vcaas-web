@@ -28,6 +28,13 @@ export type WorkspaceRow = {
   lastAgentAt: string | null;
 };
 
+export type AgentSessionSummary = {
+  sessionId: string;
+  summary: string;
+  createdAt: string;
+  lastActiveAt: string;
+};
+
 export type WorkspaceLimits = {
   maxFiles: number;
   maxDepth: number;
@@ -61,6 +68,8 @@ export type WorkspaceSummary = {
   // Longhorn volume usage (block-layer actualSize) + provisioned capacity;
   // null when the volume or its size is not yet reported.
   usage?: { usedBytes: number | null; capacityBytes: number | null };
+  // Live PiWorker state, not whether the project has been initialized.
+  cloudComputer: "on" | "off" | "starting" | "stopping" | "unknown";
 };
 
 /** Human-readable byte size for usage display ("0.06 G"). Client-safe. */

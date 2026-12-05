@@ -5,7 +5,7 @@
 // `events` SSE route. Body: { clientId, turnId, message, revision }.
 
 import { requireOwnedWorkspace } from "@/app/lib/auth/access";
-import { sendPrompt } from "@/app/lib/bridge/session";
+import { sendPrompt, touchWorkspaceActivity } from "@/app/lib/bridge/session";
 import { agentError, isClientId, readAgentBody } from "../lease";
 import { jsonResponse, errorResponse } from "@/app/lib/workspace/api-helpers";
 
@@ -20,6 +20,7 @@ export async function POST(request: Request, { params }: Context) {
   if (!auth.ok) return auth.response;
   const body = await readAgentBody(request);
   if (!isClientId(body.clientId)) return errorResponse(400, "INVALID_AGENT_LEASE", "请提供有效的页面租约。", { messageKey: "agent.invalidLease" });
+  touchWorkspaceActivity(workspaceId, body.clientId);
   if (!isClientId(body.turnId)) return errorResponse(400, "INVALID_AGENT_TURN", "页面版本已更新，请刷新后重试。", { messageKey: "agent.staleTurn" });
   const message = typeof body.message === "string" ? body.message : "";
   if (!message.trim()) {

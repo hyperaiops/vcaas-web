@@ -24,6 +24,7 @@ export default function WorkspaceDashboard({ userName, canLogout = true }: { use
   const dialogRef = useRef<HTMLDialogElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   const creatingRef = useRef(false);
+  const refreshControllerRef = useRef<AbortController | null>(null);
   const formId = useId();
 
   function openCreateDialog() {
@@ -41,27 +42,58 @@ export default function WorkspaceDashboard({ userName, canLogout = true }: { use
     setCreateError(null);
   }
 
-  const refreshWorkspaces = useCallback(async () => {
+  const refreshWorkspaces = useCallback(async (background = false) => {
+    if (background && refreshControllerRef.current) return [];
+    refreshControllerRef.current?.abort();
+    const controller = new AbortController();
+    refreshControllerRef.current = controller;
+    const timeout = setTimeout(() => controller.abort(), 15_000);
+    const current = () => refreshControllerRef.current === controller;
     try {
-      const res = await authenticatedFetch("/api/v1/workspaces", { cache: "no-store" });
+      const res = await authenticatedFetch("/api/v1/workspaces", { cache: "no-store", signal: controller.signal });
       if (!res.ok) throw new Error(m.dashboard.requestFailed({ status: String(res.status) }));
       const data = (await res.json()) as { workspaces: WorkspaceSummary[]; quota?: Quota };
+      if (!current()) return [];
       setWorkspaces(data.workspaces);
       setQuota(data.quota ?? null);
+      setError((previous) => previous === m.dashboard.loadFailed ? null : previous);
       return data.workspaces;
     } catch (err) {
-      console.error("Workspace load failed", err);
-      setError(m.dashboard.loadFailed);
-      setWorkspaces([]);
+      if (!current()) return [];
+      // A missed refresh must not erase the user's projects or leave a stale
+      // green status looking live. The next successful poll replaces unknown.
+      setWorkspaces((previous) => previous.map((workspace) => ({ ...workspace, cloudComputer: "unknown" })));
+      if (!background) {
+        console.error("Workspace load failed", err);
+        setError(m.dashboard.loadFailed);
+      }
       return [];
     } finally {
-      setLoading(false);
+      clearTimeout(timeout);
+      if (current()) {
+        refreshControllerRef.current = null;
+        setLoading(false);
+      }
     }
   }, [m.dashboard]);
 
   useEffect(() => {
+    const refreshVisible = () => {
+      if (document.visibilityState === "visible") void refreshWorkspaces(true);
+    };
     const timer = setTimeout(() => void refreshWorkspaces(), 0);
-    return () => clearTimeout(timer);
+    const poll = setInterval(refreshVisible, 5_000);
+    window.addEventListener("focus", refreshVisible);
+    document.addEventListener("visibilitychange", refreshVisible);
+    return () => {
+      clearTimeout(timer);
+      clearInterval(poll);
+      window.removeEventListener("focus", refreshVisible);
+      document.removeEventListener("visibilitychange", refreshVisible);
+      const controller = refreshControllerRef.current;
+      refreshControllerRef.current = null;
+      controller?.abort();
+    };
   }, [refreshWorkspaces]);
 
   async function createWorkspace(event: React.FormEvent) {

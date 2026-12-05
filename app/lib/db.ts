@@ -12,7 +12,8 @@
 import "server-only";
 import crypto from "node:crypto";
 import { Prisma, PrismaClient } from "@prisma/client";
-import { isValidWorkspaceId, type WorkspaceRow } from "./workspace/types";
+import { sessionTimestamp, summarizeSessionPrompt } from "./bridge/session-metadata";
+import { isValidWorkspaceId, type WorkspaceRow, type AgentSessionSummary } from "./workspace/types";
 import type { ApiMessageArgs, ApiMessageKey } from "./i18n/api-messages";
 
 export type NewWorkspace = {
@@ -119,9 +120,38 @@ export async function touchWorkspaceAgentActivity(id: string): Promise<void> {
   });
 }
 
+export async function listAgentSessionSummaries(workspaceId: string): Promise<AgentSessionSummary[]> {
+  return (await getPrisma()).agentSession.findMany({
+    where: { workspaceId },
+    select: { sessionId: true, summary: true, createdAt: true, lastActiveAt: true },
+    orderBy: { lastActiveAt: "desc" },
+  });
+}
+
+/** Existing summaries are preserved on resume. Backfilling from a transcript
+ * must not count as new agent activity or reorder the session index. */
+export async function recordAgentSessionPrompt(workspaceId: string, sessionId: string, prompt: string, { touchActivity = true, startedAt }: { touchActivity?: boolean; startedAt?: string } = {}): Promise<void> {
+  const summary = summarizeSessionPrompt(prompt);
+  if (!summary) return;
+  const now = new Date().toISOString();
+  const started = startedAt ? Date.parse(sessionTimestamp(startedAt)) : NaN;
+  const createdAt = Number.isFinite(started) ? new Date(started).toISOString() : now;
+  await (await getPrisma()).agentSession.upsert({
+    where: { workspaceId_sessionId: { workspaceId, sessionId: sessionId.toLowerCase() } },
+    create: { workspaceId, sessionId: sessionId.toLowerCase(), summary, createdAt, lastActiveAt: touchActivity ? now : createdAt },
+    update: touchActivity ? { lastActiveAt: now } : {},
+  });
+}
+
 export async function deleteWorkspace(id: string, ownerId: string): Promise<boolean> {
-  const result = await (await getPrisma()).workspace.deleteMany({ where: { id, ownerId } });
-  return result.count > 0;
+  const db = await getPrisma();
+  const deleted = await db.$transaction(async (tx) => {
+    const result = await tx.workspace.deleteMany({ where: { id, ownerId } });
+    if (result.count === 0) return false;
+    await tx.agentSession.deleteMany({ where: { workspaceId: id } });
+    return true;
+  });
+  return deleted;
 }
 
 function generateId(name: string): string {

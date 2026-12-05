@@ -7,17 +7,19 @@ import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import { ensurePiWorker, deletePiWorker, listWorkspaceSessions, fetchSessionMessages } from "@/app/lib/bridge/k8s";
 import { BridgeLifecycleError } from "@/app/lib/bridge/runtime";
+import { parseTranscriptMessages, type TranscriptMessage } from "@/app/lib/bridge/transcript";
+import { sessionIdFromState, summarizeSessionPrompt } from "@/app/lib/bridge/session-metadata";
 import { activityDetail, activityInput, activityName, limitActivityDetails, type Activity, type ActivityInput } from "@/app/lib/bridge/activity";
-import { getWorkspace, touchWorkspaceAgentActivity } from "@/app/lib/db";
+import { getWorkspace, touchWorkspaceAgentActivity, listAgentSessionSummaries, recordAgentSessionPrompt } from "@/app/lib/db";
+import { isValidWorkspaceId } from "@/app/lib/workspace/types";
 
 export { BridgeLifecycleError };
 
-// Grace period between the last lease release and PiWorker teardown. The old
-// 30s window meant a page refresh or a brief tab switch destroyed the CR,
-// and the next open paid the full Longhorn re-attach + probe cold start
-// ("connecting forever"). Ten minutes matches the auto-resume window: within
-// it the same pod (and its warm volume) is still there.
-const GRACE_MS = 10 * 60_000;
+// Grace period between the last lease release and PiWorker teardown. Five
+// minutes survives refreshes and short tab switches without leaving idle pods
+// for long. The independent 10-minute auto-resume window controls history, not
+// whether the compute instance is kept alive.
+const GRACE_MS = 300_000;
 const FRESH_MS = 300_000;
 const TOMBSTONE_MS = 900_000; // exceeds the full accepted issuedAt window, including skew
 const CAPACITY = 10_000;
@@ -32,10 +34,10 @@ export type AgentLease = { clientId: string; issuedAt: number };
 type Transport = { kind: "ws"; socket: WebSocket };
 
 type Subscriber = { send: (frame: string) => void; onRelease?: () => void };
-type Lease = { issuedAt: number; released: boolean; expires: number; subscribers: Set<Subscriber>; timer?: ReturnType<typeof setTimeout> };
+type Lease = { issuedAt: number; released: boolean; expires: number; subscribers: Set<Subscriber>; timer?: ReturnType<typeof setTimeout>; lastSeen: number };
 type TurnPhase = "running" | "retrying" | "compacting" | "stopping" | "uncertain" | "done" | "stopped" | "failed";
 type Turn = {
-  id: string; clientId: string; promptId: string; phase: TurnPhase; text: string; activities: Activity[];
+  id: string; clientId: string; promptId: string; promptText: string; revision: string; phase: TurnPhase; text: string; activities: Activity[];
   activityIds: Map<string, string>; detailPending: Set<string>; detailAttempts: Map<string, string>;
   detailQueued: Map<string, { input: ActivityInput; signature: string; transport: Transport | null }>;
   detailCandidates: Map<string, Pick<Activity, "detail" | "metrics">>;
@@ -46,16 +48,59 @@ type Turn = {
 type PendingRpc = { command: string; resolve: (data: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
 type Generation = {
   controller: AbortController; connecting: Promise<AgentConnect> | null; transport: Transport | null;
+  stage: "provisioning" | "connecting" | "resuming" | "ready";
   handle: AgentConnect | null; busy: boolean; turn: Turn | null; sequence: number;
   revision: string; revisionReason: "initial" | "session" | "transport"; switching: boolean; switchUncertain: boolean;
   cancelled: Map<string, number>; completed: Map<string, Turn>; recent: Map<string, number>;
   pendingRpc: Map<string, PendingRpc>;
-  // The Pi session this generation runs: "new" | "continue" | a session UUID.
-  // Reconnects reuse it so a transport drop never silently changes sessions.
+  // The session currently running in this generation: a UUID when known, or
+  // "continue" before Pi has reported its actual file. Reconnects never change
+  // it silently; transient "new" only exists before session resolution.
   sessionChoice: string;
+  // The session this connection was asked to restore. It drives transcript
+  // loading, independently of Pi reporting its current file id later.
+  resumeSessionId?: string;
+  resumeSessionStartedAt?: string;
+  // Accepted prompt ids already summarized for the current session. Reconnects
+  // reuse the generation, so a retry never overwrites the first-prompt summary.
+  summarizedPrompts: Set<string>;
 };
-type Workspace = { leases: Map<string, Lease>; generation: Generation | null; cleanup: Promise<void> | null; dirty: boolean; fenced: boolean; retry?: ReturnType<typeof setTimeout> };
+type Workspace = { id: string; leases: Map<string, Lease>; generation: Generation | null; cleanup: Promise<void> | null; dirty: boolean; fenced: boolean; retry?: ReturnType<typeof setTimeout> };
 const workspaces = new Map<string, Workspace>();
+
+/** Any browser request for this workspace is a liveness heartbeat: the preview
+ * polls the tree while the page is open, so network loss naturally stops it.
+ * No inference from a half-open SSE socket is needed. */
+export function touchWorkspaceActivity(id: string, clientId?: string): void {
+  const w = workspaces.get(id);
+  if (!w) return;
+  const now = Date.now();
+  for (const [key, lease] of w.leases) {
+    if ((!clientId || key === clientId) && !lease.released) lease.lastSeen = now;
+  }
+}
+
+// Watchdog for half-open connections: /stop may never arrive and an SSE abort
+// may be delayed by TCP for hours, but browser heartbeats stop immediately on
+// network loss. Force cleanup independently of new requests. The extra grace
+// lets an idle-but-live page finish its next poll before we tear it down.
+const ACTIVITY_TIMEOUT_MS = GRACE_MS + 60_000;
+const ACTIVITY_SWEEP_MS = 30_000;
+const watchdog = setInterval(() => {
+  const now = Date.now();
+  for (const [id, w] of workspaces) {
+    if (w.fenced || w.dirty || w.cleanup) continue;
+    const leases = [...w.leases.values()];
+    if (!leases.some((l) => !l.released)) continue;
+    if (leases.some((l) => !l.released && now - l.lastSeen < ACTIVITY_TIMEOUT_MS)) continue;
+    for (const lease of leases) release(w, lease);
+    void shutdown(id, w).catch((err) => {
+      console.error(`[agent:${id}] activity watchdog shutdown failed`, err);
+    });
+  }
+}, ACTIVITY_SWEEP_MS);
+watchdog.unref?.();
+
 function error(status: number, code: string, message: string): never { throw new BridgeLifecycleError(status, code, message); }
 function sweep() {
   const now = Date.now();
@@ -69,7 +114,7 @@ function workspace(id: string) {
   let w = workspaces.get(id);
   if (!w) {
     if (workspaces.size >= CAPACITY) error(503, "LEASE_CAPACITY", "Lifecycle capacity reached; retry later");
-    w = { leases: new Map(), generation: null, cleanup: null, dirty: false, fenced: false };
+    w = { id, leases: new Map(), generation: null, cleanup: null, dirty: false, fenced: false };
     workspaces.set(id, w);
   }
   return w;
@@ -156,7 +201,7 @@ export async function ensureAgentSession(id: string, input: AgentLease): Promise
     fresh(input);
     if (w.dirty && !w.cleanup) error(503, "CLEANUP_PENDING", "Agent cleanup must succeed before starting");
     if (w.leases.size >= CAPACITY) error(503, "LEASE_CAPACITY", "Lease capacity reached; retry later");
-    l = { issuedAt: input.issuedAt, released: false, expires: 0, subscribers: new Set() };
+    l = { issuedAt: input.issuedAt, released: false, expires: 0, subscribers: new Set(), lastSeen: Date.now() };
     w.leases.set(input.clientId, l);
   }
   // Register first so a stop arriving while deletion drains can tombstone this
@@ -170,7 +215,7 @@ export async function ensureAgentSession(id: string, input: AgentLease): Promise
   }
   live(w, input.clientId);
   if (w.dirty) { release(w, l); error(503, "CLEANUP_PENDING", "Agent cleanup must succeed before starting"); }
-  if (!w.generation) w.generation = { controller: new AbortController(), connecting: null, transport: null, handle: null, busy: false, turn: null, sequence: 0, revision: randomUUID(), revisionReason: "initial", switching: false, switchUncertain: false, cancelled: new Map(), completed: new Map(), recent: new Map(), pendingRpc: new Map(), sessionChoice: "" };
+  if (!w.generation) w.generation = { controller: new AbortController(), connecting: null, transport: null, stage: "provisioning", handle: null, busy: false, turn: null, sequence: 0, revision: randomUUID(), revisionReason: "initial", switching: false, switchUncertain: false, cancelled: new Map(), completed: new Map(), recent: new Map(), pendingRpc: new Map(), sessionChoice: "", summarizedPrompts: new Set() };
   try {
     const handle = await connect(id, w, w.generation);
     live(w, input.clientId);
@@ -192,7 +237,7 @@ export async function releaseAgentLease(id: string, input: AgentLease): Promise<
   if (!l) {
     fresh(input);
     if (w.leases.size >= CAPACITY) error(503, "LEASE_CAPACITY", "Lease capacity reached; retry later");
-    l = { issuedAt: input.issuedAt, released: false, expires: 0, subscribers: new Set() };
+    l = { issuedAt: input.issuedAt, released: false, expires: 0, subscribers: new Set(), lastSeen: Date.now() };
     w.leases.set(input.clientId, l);
   }
   release(w, l);
@@ -208,10 +253,17 @@ function snapshot(g: Generation, clientId: string): string {
   return JSON.stringify({
     type: "turn_snapshot", version: 1, sequence: g.sequence, busy: g.busy,
     revision: g.revision, revisionReason: g.revisionReason, switching: g.switching, uncertain: g.switchUncertain,
+    stage: g.stage,
     otherTurnLatest: !!g.turn && g.turn.clientId !== clientId,
     ...(t ? { turn: { id: t.id, text: t.text, phase: t.phase, activities: t.activities, truncated: t.truncated } } : {}),
   });
 }
+function setGenerationStage(w: Workspace, g: Generation, stage: Generation["stage"]) {
+  if (g.stage === stage) return;
+  g.stage = stage;
+  publishSnapshot(w, g);
+}
+
 function publishSnapshot(w: Workspace, g: Generation) {
   g.sequence++;
   for (const [clientId, lease] of w.leases) {
@@ -280,9 +332,9 @@ function requestAbort(w: Workspace, g: Generation, t: Turn) {
     markUncertain(w, g, t);
   }
 }
-function newTurn(clientId: string, turnId: string): Turn {
+function newTurn(clientId: string, turnId: string, promptText: string = "", revision: string = ""): Turn {
   return {
-    id: turnId, clientId, promptId: `req-${randomUUID()}`, phase: "running", text: "", activities: [],
+    id: turnId, clientId, promptId: `req-${randomUUID()}`, promptText, revision, phase: "running", text: "", activities: [],
     activityIds: new Map(), detailPending: new Set(), detailAttempts: new Map(), detailQueued: new Map(), detailCandidates: new Map(),
     activityOverflow: false, truncated: false, sent: false, accepted: false, started: false, settled: false,
     cancelRequested: false, aborted: false, failed: false, pendingAborts: new Set(), epoch: 0, abortEpoch: 0,
@@ -294,13 +346,14 @@ export async function sendPrompt(id: string, clientId: string, message: string, 
   live(w, clientId);
   const g = w.generation;
   if (!g) error(410, "LEASE_RELEASED", "Agent was released");
+  if (!isValidWorkspaceId(id)) error(400, "INVALID_WORKSPACE", "Invalid workspace id");
   if (g.turn?.id === turnId && g.turn.clientId === clientId) return;
   const recentKey = `${clientId}:${turnId}`;
   const recentExpiry = g.recent.get(recentKey);
   if (recentExpiry && recentExpiry > Date.now()) return;
   if (recentExpiry) g.recent.delete(recentKey);
   if (g.busy) error(409, "AGENT_BUSY", "Agent is already processing a request");
-  const t = newTurn(clientId, turnId);
+  const t = newTurn(clientId, turnId, message, g.revision);
   g.completed.delete(clientId);
   g.turn = t;
   g.busy = true;
@@ -374,18 +427,76 @@ function rejectPendingRpc(g: Generation) {
   g.pendingRpc.clear();
 }
 
+/** Keep retries tied to the accepted turn and session revision, not g.turn,
+ * which may already belong to a newer prompt when a timer fires. */
+async function recordAcceptedPrompt(w: Workspace, g: Generation, t: Turn, revision = t.revision, attempt = 0): Promise<void> {
+  const valid = () => current(w, g) && g.revision === revision && !g.switching && !g.switchUncertain;
+  if (!t.promptText.trim() || !valid() || g.summarizedPrompts.has(t.promptId)) return;
+  let retry = false;
+  try {
+    const transport = g.transport;
+    if (!transport) { retry = true; return; }
+    const state = await rpcCommand(w, g, { type: "get_state" });
+    if (!valid() || g.transport !== transport) return;
+    const sessionId = sessionIdFromState(state);
+    if (!sessionId) { retry = true; return; }
+    const data = await rpcCommand(w, g, { type: "get_messages" });
+    if (!valid() || g.transport !== transport) return;
+    const messages = parseTranscriptMessages(data !== null && typeof data === "object" && "messages" in data ? data.messages : undefined);
+    const firstPrompt = messages.find((message) => message.role === "user")?.text ?? t.promptText;
+    g.sessionChoice = sessionId;
+    await recordAgentSessionPrompt(w.id, sessionId, firstPrompt);
+    if (!valid()) return;
+    // A failed DB write must remain retryable.
+    g.summarizedPrompts.add(t.promptId);
+    publishSnapshot(w, g);
+  } catch (err) {
+    retry = true;
+    console.warn(`[agent:${w.id}] failed to persist session summary`, err);
+  } finally {
+    if (retry && attempt < 10 && valid()) {
+      const delay = Math.min(500 * 2 ** attempt, 10_000);
+      setTimeout(() => { void recordAcceptedPrompt(w, g, t, revision, attempt + 1); }, delay).unref?.();
+    }
+  }
+}
+
+async function backfillSessionSummary(workspaceId: string, sessionId: string, messages: TranscriptMessage[], startedAt?: string): Promise<void> {
+  const prompt = messages.find((message) => message.role === "user")?.text;
+  if (!prompt) return;
+  try {
+    await recordAgentSessionPrompt(workspaceId, sessionId, prompt, { touchActivity: false, startedAt });
+  } catch (err) {
+    console.warn(`[agent:${workspaceId}] failed to backfill session summary`, err);
+  }
+}
+
 export async function getCurrentTranscript(id: string, clientId: string) {
   const w = workspaces.get(id);
   if (!w) error(410, "LEASE_RELEASED", "Unknown lease");
   live(w, clientId);
   const g = w.generation;
   if (!g || !g.handle) error(410, "LEASE_RELEASED", "Agent was released");
-  const sessions = await listWorkspaceSessions(g.handle).catch(() => []);
+  const [files, rows] = await Promise.all([
+    listWorkspaceSessions(g.handle).catch(() => []),
+    listAgentSessionSummaries(id).catch((err) => {
+      console.warn(`[agent:${id}] failed to load session summaries`, err);
+      return [];
+    }),
+  ]);
+  const summaries = new Map(rows.map((row) => [row.sessionId.toLowerCase(), row.summary]));
+  const sessions = files.map((file) => ({
+    ...file, summary: summarizeSessionPrompt(summaries.get(file.id.toLowerCase())?.trim() || file.summary || ""),
+  }));
+  if (g.sessionChoice === "continue" && files.length > 0) g.sessionChoice = files[0].id;
+  if (g.sessionChoice === "pending") g.sessionChoice = "continue";
   return {
     apiVersion: "v1",
     supported: true as const,
-    active: g.sessionChoice === "new" ? null : g.sessionChoice,
+    revision: g.revision,
+    active: sessionIdFromState({ sessionId: g.sessionChoice }),
     sessions,
+    resumeSessionId: g.resumeSessionId ?? null,
   };
 }
 
@@ -401,12 +512,28 @@ export async function getSessionTranscript(id: string, clientId: string, session
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) {
     error(400, "INVALID_SESSION_ID", "Invalid session id");
   }
+  const revision = g.revision;
+  const checkSession = () => {
+    live(w, clientId); check(w, g);
+    if (g.revision !== revision || g.switching || g.switchUncertain) error(409, "AGENT_BUSY", "Agent session is changing");
+  };
   const sessions = await listWorkspaceSessions(g.handle);
-  if (!sessions.some((s) => s.id.toLowerCase() === sessionId.toLowerCase())) {
-    error(404, "SESSION_NOT_FOUND", "Session not found in this workspace");
+  checkSession();
+  const session = sessions.find((s) => s.id.toLowerCase() === sessionId.toLowerCase());
+  if (!session) error(404, "SESSION_NOT_FOUND", "Session not found in this workspace");
+  // The restored agent already holds the authoritative conversation. Read it
+  // directly instead of depending on the bridge's version-specific JSONL parser.
+  if (g.sessionChoice.toLowerCase() === sessionId.toLowerCase()) {
+    const data = await rpcCommand(w, g, { type: "get_messages" });
+    checkSession();
+    const messages = parseTranscriptMessages(data !== null && typeof data === "object" && "messages" in data ? data.messages : undefined);
+    void backfillSessionSummary(id, sessionId, messages, session.startedAt);
+    return { apiVersion: "v1", sessionId, messages };
   }
   const messages = await fetchSessionMessages(g.handle, sessionId);
+  checkSession();
   if (messages === null) error(404, "SESSION_NOT_FOUND", "Session not found in this workspace");
+  void backfillSessionSummary(id, sessionId, messages, session.startedAt);
   return { apiVersion: "v1", sessionId, messages };
 }
 
@@ -425,6 +552,7 @@ export async function changeAgentSession(id: string, clientId: string, revision:
   if (g.busy || g.switching) error(409, "AGENT_BUSY", "Agent is already processing a request");
   const nextChoice = action === "new" ? "new" : sessionId!;
   let command: Record<string, unknown>;
+  let resumeSessionStartedAt: string | undefined;
   if (action === "new") {
     command = { type: "new_session" };
   } else {
@@ -437,6 +565,7 @@ export async function changeAgentSession(id: string, clientId: string, revision:
     const sessions = await listWorkspaceSessions(g.handle);
     const match = sessions.find((s) => s.id.toLowerCase() === sessionId.toLowerCase());
     if (!match) error(404, "SESSION_NOT_FOUND", "Session not found in this workspace");
+    resumeSessionStartedAt = match.startedAt;
     command = { type: "switch_session", sessionPath: sessionFilePath(match.startedAt, match.id) };
   }
   if (g.sessionChoice === nextChoice) {
@@ -452,15 +581,19 @@ export async function changeAgentSession(id: string, clientId: string, revision:
     const result = await rpcCommand(w, g, command);
     const cancelled = result !== null && typeof result === "object" && (result as { cancelled?: unknown }).cancelled === true;
     if (cancelled) return { apiVersion: "v1", switched: false as const, cancelled: true as const, revision: g.revision };
-    // After a runtime switch the live Pi session no longer matches the id we
-    // asked for (switch_session returns no new id). If the pod is later
-    // rebuilt, "continue" resumes whatever is newest on disk — closest to the
-    // user's intent. A "new" session likewise resumes the fresh one it created.
-    g.sessionChoice = "continue";
+    // Restore has a stable file id; a new session resolves to its actual file
+    // on the first accepted prompt (get_state), never to a later session.
+    g.sessionChoice = action === "restore" ? nextChoice : "new";
+    g.resumeSessionId = action === "restore" ? nextChoice : undefined;
+    g.resumeSessionStartedAt = resumeSessionStartedAt;
+    g.summarizedPrompts.clear();
     g.revision = randomUUID();
     g.revisionReason = "session";
     g.switchUncertain = false;
     return { apiVersion: "v1", switched: true as const, revision: g.revision };
+  } catch (err) {
+    console.warn(`[agent:${id}] session ${action} failed`, err);
+    throw err;
   } finally {
     g.switching = false;
     publishSnapshot(w, g);
@@ -524,12 +657,22 @@ function connect(id: string, w: Workspace, g: Generation): Promise<AgentConnect>
         const handle = await ensurePiWorker(id, g.controller.signal);
         check(w, g);
         if (!g.sessionChoice) {
+          setGenerationStage(w, g, "resuming");
           g.sessionChoice = await decideSessionChoice(id, handle, g.controller.signal);
           check(w, g);
+          if (g.sessionChoice === "continue") {
+            const sessions = await listWorkspaceSessions(handle).catch(() => []);
+            if (sessions[0]) {
+              g.resumeSessionId = sessions[0].id;
+              g.resumeSessionStartedAt = sessions[0].startedAt;
+            }
+          }
         }
         const withSession = { ...handle, sessionParam: g.sessionChoice === "new" ? undefined : g.sessionChoice };
+        setGenerationStage(w, g, "connecting");
         await openWebSocket(id, w, g, withSession);
         check(w, g); g.handle = withSession;
+        setGenerationStage(w, g, "ready");
         return withSession;
       } catch (err) {
         check(w, g);
@@ -602,6 +745,9 @@ function deliver(w: Workspace, g: Generation, frame: string): void {
   let event: Record<string, unknown>;
   try { event = JSON.parse(frame) as Record<string, unknown>; } catch { return; }
   if (!event || typeof event !== "object") return;
+  // Control responses (get_state, session switching) belong to the connection
+  // Prompt responses settle their turn even while a session switch is in
+  // flight, otherwise the UI can remain stuck in "sending".
   if (event.type === "response" && typeof event.id === "string") {
     const pending = g.pendingRpc.get(event.id);
     if (pending && event.command === pending.command) {
@@ -612,15 +758,19 @@ function deliver(w: Workspace, g: Generation, frame: string): void {
       return;
     }
   }
-  if (g.switching || g.switchUncertain) return;
-  const t = g.turn;
-  if (!t || !g.busy || !t.sent) return;
-  if (event.type === "response" && event.command === "prompt" && event.id === t.promptId) {
+  if (event.type === "response" && event.command === "prompt" && g.turn && event.id === g.turn.promptId) {
+    const t = g.turn;
+    if (!t.sent) return;
     if (event.success !== true) {
+      if (!g.busy) return;
       t.failed = true; t.settled = true;
       finishTurn(w, g, t);
     } else {
       t.accepted = true;
+      void recordAcceptedPrompt(w, g, t);
+      // Pi may acknowledge prompt after agent_settled. Its summary still needs
+      // saving, but a completed turn must not restart its watchdog.
+      if (!g.busy) return;
       if (!t.started) watchTurn(w, g, t);
       else if (!t.pendingAborts.size) clearTurnTimer(t);
       if (t.phase === "uncertain") setPhase(w, g, t, t.cancelRequested ? "stopping" : "running");
@@ -628,6 +778,9 @@ function deliver(w: Workspace, g: Generation, frame: string): void {
     }
     return;
   }
+  if (g.switching || g.switchUncertain) return;
+  const t = g.turn;
+  if (!t || !g.busy || !t.sent) return;
   if (event.type === "response" && event.command === "abort" && typeof event.id === "string" && t.pendingAborts.has(event.id)) {
     t.pendingAborts.delete(event.id);
     clearTurnTimer(t);

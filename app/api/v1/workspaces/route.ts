@@ -4,7 +4,7 @@ import { listWorkspaces, countWorkspaces, createWorkspace, workspaceIdUsed, dele
 import { requireUser } from "@/app/lib/auth/access";
 import { getUserQuotas } from "@/app/lib/workspace/usage";
 import { isValidWorkspaceId, type WorkspaceRow } from "@/app/lib/workspace/types";
-import { ensurePiWorker, deletePiWorker, deleteWorkspaceVolume, uploadTemplate, fetchTreeEntries, longhornWorkspaceUsage } from "@/app/lib/bridge/k8s";
+import { ensurePiWorker, deletePiWorker, deleteWorkspaceVolume, uploadTemplate, fetchTreeEntries, longhornWorkspaceUsage, cloudComputerState } from "@/app/lib/bridge/k8s";
 import { getTemplateTarball } from "@/app/lib/workspace/template";
 
 export const runtime = "nodejs";
@@ -23,13 +23,14 @@ export async function GET() {
   // (default 3), so this stays cheap; individual failures degrade to "unknown"
   // rather than failing the list.
   const { maxWorkspaces } = getUserQuotas();
-  const usages = await Promise.all(
-    rows.map((row) => longhornWorkspaceUsage(row.id).catch(() => ({ usedBytes: null, capacityBytes: null }))),
-  );
+  const [usages, states] = await Promise.all([
+    Promise.all(rows.map((row) => longhornWorkspaceUsage(row.id).catch(() => ({ usedBytes: null, capacityBytes: null })))),
+    Promise.all(rows.map((row) => cloudComputerState(row.id))),
+  ]);
   return jsonResponse({
     apiVersion: "v1",
     quota: { maxWorkspaces, usedWorkspaces: rows.length },
-    workspaces: rows.map((row, index) => ({ ...publicWorkspace(row), usage: usages[index] })),
+    workspaces: rows.map((row, index) => ({ ...publicWorkspace(row), usage: usages[index], cloudComputer: states[index] })),
   });
 }
 

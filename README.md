@@ -280,12 +280,14 @@ Kubernetes finalizer 和 Pod 正常终止可能使资源稍后才完全消失。
 不替代服务器进程崩溃后的持久资源回收控制器。页面请求中的 clientId 不是认证凭据，
 所有接口仍检查会话、项目归属与变更 Origin。
 
-Run `pnpm test`, `pnpm exec tsc --noEmit`, and `pnpm lint`. Database-backed tests
-require `DATABASE_URL` pointing at a MySQL 8.0 test database (see
-`deploy/local/compose.envoy.yaml`) and are skipped without it; the remaining
-tests use a mock OIDC provider with real RSA signatures. No real client
-secret or identity-provider account is required. A real browser login/logout
-against the configured HTTPS site remains an explicit deployment acceptance step.
+Tests prioritize the mainline system workflow, not unit-test count or code
+coverage. See [tests/README.md](tests/README.md) for the isolated MySQL/test-app
+setup. `pnpm test` runs the real HTTP/agent system workflow plus one MySQL
+integration smoke test; missing prerequisites fail explicitly rather than
+silently skipping everything. `pnpm test:system` and `pnpm test:db` run either
+suite separately. Use `pnpm exec tsc --noEmit` and `pnpm lint` for static checks.
+Browser SSO, WebContainer preview, and interactive UI acceptance remain explicit
+release checks; API system tests do not claim to cover those browser behaviors.
 
 ## Architecture
 

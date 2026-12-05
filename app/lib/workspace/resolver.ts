@@ -7,6 +7,7 @@
 import { WorkspaceTreeError, type BuiltTree } from "./builder";
 import { buildRemoteTree } from "./remote-builder";
 import { ensurePiWorker, fetchTreeEntries } from "../bridge/k8s";
+import { touchWorkspaceActivity } from "../bridge/session";
 import { updateWorkspaceRevision } from "../db";
 import { requireOwnedWorkspace } from "../auth/access";
 import { errorResponse } from "./api-helpers";
@@ -23,6 +24,7 @@ export async function resolveWorkspaceTree(
   const auth = await requireOwnedWorkspace(workspaceId);
   if (!auth.ok) return auth;
   const { workspace } = auth;
+  touchWorkspaceActivity(workspaceId);
   try {
     const handle = await ensurePiWorker(workspace.id);
     const entries = await fetchTreeEntries(handle);

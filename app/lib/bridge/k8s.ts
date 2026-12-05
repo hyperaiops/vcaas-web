@@ -21,7 +21,9 @@ import * as k8s from "@kubernetes/client-node";
 import { createHash } from "node:crypto";
 import { getWorkspace } from "@/app/lib/db";
 import { isValidWorkspaceId } from "@/app/lib/workspace/types";
-import { ensureBridgeForward, releaseBridgeForward, PortForwardError } from "@/app/lib/bridge/port-forward";
+import { classifyCloudComputer, type CloudComputerState } from "@/app/lib/bridge/cloud-state";
+export type { CloudComputerState } from "@/app/lib/bridge/cloud-state";
+import { ensureBridgeForward, releaseBridgeForward, isBridgeForwardActive, PortForwardError } from "@/app/lib/bridge/port-forward";
 
 const GROUP = "ubi.pi.dev";
 const VERSION = "v1alpha1";
@@ -52,6 +54,28 @@ const READY_TIMEOUT_MS = Number(process.env.PI_READY_TIMEOUT_MS ?? "300000"); //
 // on delete/exit. Path suffix (/v1/rpc) is appended by the consumers; the
 // scheme may be ws:// or http://.
 const BRIDGE_URL_OVERRIDE = process.env.PI_BRIDGE_URL_OVERRIDE ?? "";
+
+/** Read-only status lookup: never ensures a worker or opens a port-forward.
+ * CR conditions can lag; use the managed Deployment for actual readiness. */
+export async function cloudComputerState(workspaceId: string): Promise<CloudComputerState> {
+  try {
+    const { custom, apps } = apis();
+    const worker = await safeGet(custom, workspaceId);
+    if (!worker || worker.metadata?.deletionTimestamp || !worker.status?.workloadName) {
+      return classifyCloudComputer(worker, null);
+    }
+    assertDnsLabel(worker.status.workloadName, "PiWorker workloadName");
+    try {
+      const deployment = await apps.readNamespacedDeployment(worker.status.workloadName, NAMESPACE);
+      return classifyCloudComputer(worker, deployment.body);
+    } catch (err) {
+      if (isNotFound(err)) return classifyCloudComputer(worker, null);
+      throw err;
+    }
+  } catch {
+    return "unknown";
+  }
+}
 
 export type AgentHandle = {
   endpoint: string; // selected ws:// Service or public wss:// endpoint
@@ -101,21 +125,24 @@ export async function deleteWorkspaceVolume(workspaceId: string): Promise<void> 
 // Lazy singleton: built once per server process. `loadFromDefault` reads disk.
 let _customApi: k8s.CustomObjectsApi | null = null;
 let _coreApi: k8s.CoreV1Api | null = null;
+let _appsApi: k8s.AppsV1Api | null = null;
 
-function apis(): { custom: k8s.CustomObjectsApi; core: k8s.CoreV1Api } {
-  if (!_customApi || !_coreApi) {
+function apis(): { custom: k8s.CustomObjectsApi; core: k8s.CoreV1Api; apps: k8s.AppsV1Api } {
+  if (!_customApi || !_coreApi || !_appsApi) {
     const kc = new k8s.KubeConfig();
     kc.loadFromDefault(); // in-cluster when mounted in a pod; kubeconfig in dev.
     _customApi = kc.makeApiClient(k8s.CustomObjectsApi);
     _coreApi = kc.makeApiClient(k8s.CoreV1Api);
+    _appsApi = kc.makeApiClient(k8s.AppsV1Api);
   }
-  return { custom: _customApi!, core: _coreApi! };
+  return { custom: _customApi!, core: _coreApi!, apps: _appsApi! };
 }
 
 type Condition = { type: string; status: string };
 type PiWorkerStatus = {
   endpoint?: string;
   serviceName?: string;
+  workloadName?: string;
   host?: string;
   bearerTokenSecretRef?: { name: string; key: string };
   conditions?: Condition[];
@@ -135,7 +162,13 @@ export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal):
   }
   const cached = handleCache.get(workspaceId);
   if (cached && cached.expires > Date.now()) {
-    return cached.handle;
+    // A cached endpoint is usable only while its local forward is still alive.
+    // Returning to the dashboard releases that forward; never let this cache
+    // skip the ensureBridgeForward call on the next workspace open.
+    if (!BRIDGE_URL_OVERRIDE || isBridgeForwardActive(workspaceId, cached.serviceName)) {
+      return cached.handle;
+    }
+    handleCache.delete(workspaceId);
   }
   const workspace = await getWorkspace(workspaceId);
   signal?.throwIfAborted();

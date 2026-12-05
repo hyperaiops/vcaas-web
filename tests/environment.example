@@ -1,0 +1,20 @@
+# Copy to .env.test at the repository root. Never use a production database.
+DATABASE_URL='mysql://webcontainer:webcontainer@127.0.0.1:3306/webcontainer_test'
+TEST_DATABASE_URL='mysql://webcontainer:webcontainer@127.0.0.1:3306/webcontainer_test'
+SYSTEM_TEST_BASE_URL='http://127.0.0.1:3001'
+
+# Test-only authentication settings, shared by the app and test runner.
+AUTH_ORIGIN='http://127.0.0.1:3001'
+AUTH_ISSUER='https://system-test.example.test/oidc'
+AUTH_CLIENT_SECRET='system-test-only'
+AUTH_SESSION_KEY='1212121212121212121212121212121212121212121212121212121212121212'
+AUTH_ALLOW_HTTP_LOCALHOST='true'
+
+# Existing test namespace with PiWorker/Longhorn and the required app RBAC.
+# Fill in your authorized test model endpoint/key locally; never commit them.
+PI_NAMESPACE='agents-test'
+PI_LITELLM_BASE_URL=''
+PI_LITELLM_MODEL=''
+PI_LITELLM_API_KEY=''
+# Local development only: use a port not occupied by the normal dev app.
+PI_BRIDGE_URL_OVERRIDE='ws://127.0.0.1:18080'
