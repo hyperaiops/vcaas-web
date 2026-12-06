@@ -342,39 +342,31 @@ graph TB
 | **PI Agent Runtime** | Processes user instructions and modifies code | Backend service |
 | **Project Source** | The actual application being developed | File system |
 
-## Workspace API Execution Flow
+## WebContainer Preview Startup
 
-When the Preview Panel mounts a workspace, the following sequence occurs:
+The preview runs inside the browser. The Workspace API supplies the project
+files; dependency installation and the dev server run inside WebContainer.
 
 ```mermaid
-sequenceDiagram
-    participant PP as Preview Panel
-    participant API as Workspace API
-    participant FS as Project Source
-    participant WC as WebContainer
-    participant Dev as Dev Server
-
-    PP->>API: GET /v1/workspaces/{id}
-    API->>FS: Scan directory, compute revision
-    API-->>PP: Manifest (revision, available sources)
-
-    PP->>API: GET /v1/workspaces/{id}/snapshot (or /tree)
-    API->>FS: Read files, build representation
-    API-->>PP: Binary snapshot / JSON tree
-
-    PP->>WC: mount(snapshot/tree)
-    WC-->>PP: Filesystem ready
-
-    PP->>WC: spawn("pnpm install")
-    WC-->>PP: Dependencies installed
-
-    PP->>WC: spawn("pnpm run dev")
-    WC->>Dev: Start dev server
-    Dev-->>PP: server-ready event (port, URL)
-
-    PP->>PP: Load URL in iframe
-    PP-->>PP: Display running app
+flowchart TD
+    Open["打开工作区"] --> Terminal["加载 xterm 终端"]
+    Terminal --> Boot["启动或复用当前页面的 WebContainer"]
+    Boot --> Tree["向 Workspace API 请求项目文件树"]
+    Tree --> Files{"文件已就绪？"}
+    Files -->|是| Mount["挂载项目文件并启动终端 Shell"]
+    Files -->|空目录且未超时| Wait["短暂等待后重试"]
+    Wait --> Tree
+    Mount --> Install["安装依赖：pnpm install --prefer-offline"]
+    Install --> Dev["清理 .next，运行 pnpm run dev"]
+    Dev --> Ready["收到 server-ready，探测预览地址"]
+    Ready --> Preview["在 iframe 中打开预览"]
 ```
+
+The preview requests the JSON tree from `GET /api/v1/workspaces/{id}/tree`.
+Empty trees are retried while a new workspace is being initialized. The
+`server-ready` event signals that the dev server has a URL; the browser still
+needs to load the page in the iframe. See
+[`WebContainerPreview.tsx`](app/components/WebContainerPreview.tsx).
 
 ## PI Agent Modification Flow
 

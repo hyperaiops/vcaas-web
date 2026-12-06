@@ -879,7 +879,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
           />
         </div>
         {(conn === "connecting" || (conn === "open" && (sessionSwitching || sessionActionPending || historyState === "loading"))) && (
-          <div className="pointer-events-none absolute inset-x-4 bottom-0 translate-y-full pt-2">
+          <div className={`pointer-events-none absolute inset-x-4 bottom-0 translate-y-full pt-2 ${conn === "connecting" || historyState === "loading" ? "hidden" : ""}`}>
             <div className="flex items-center gap-2 text-xs text-[var(--brand-muted)]" role="status" aria-live="polite">
               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500 motion-reduce:animate-none" />
               <span className="truncate">{stageLabel(ap, conn === "open" && historyState === "loading" ? "resuming" : agentStage)}</span>
