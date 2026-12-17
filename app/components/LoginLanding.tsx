@@ -132,7 +132,6 @@ export default function LoginLanding({ groupUrl = null }: { groupUrl?: string | 
                 <tr><th scope="row">{L.rowUsage}</th><td>{L.rowUsageFree}</td><td>{L.rowUsageBiz}</td></tr>
                 <tr><th scope="row">{L.rowDeploy}</th><td>{L.rowDeployFree}</td><td>{L.rowDeployBiz}</td></tr>
                 <tr><th scope="row">{L.rowDuration}</th><td>{L.rowDurationFree}</td><td>{L.rowDurationBiz}</td></tr>
-                <tr><th scope="row">{L.rowFiling}</th><td>—</td><td>{L.rowFilingBiz}</td></tr>
                 <tr>
                   <th scope="row">{L.rowStart}</th>
                   <td><a className={styles.planLink} href="/auth/login">{L.startFree} <span aria-hidden="true">↗</span></a></td>

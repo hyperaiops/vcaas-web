@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import WorkspaceCard from "./WorkspaceCard";
+import DeploymentSettings, { ServerSettings } from "./DeploymentSettings";
 import UserMenu from "./UserMenu";
 import { authenticatedFetch } from "@/app/lib/auth/client";
 import { useMessages } from "@/app/lib/i18n/context";
@@ -21,6 +22,8 @@ export default function WorkspaceDashboard({ userName, canLogout = true }: { use
   const [newName, setNewName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [serversOpen, setServersOpen] = useState(false);
+  const [deploymentWorkspace, setDeploymentWorkspace] = useState<WorkspaceSummary | null>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   const creatingRef = useRef(false);
@@ -175,14 +178,19 @@ export default function WorkspaceDashboard({ userName, canLogout = true }: { use
 {m.dashboard.heroDescription}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={openCreateDialog}
-              disabled={creating}
-              className="brand-button min-h-12 shrink-0 self-start px-5 py-2.5 text-sm sm:self-auto"
-            >
-              <span className="text-lg leading-none" aria-hidden="true">＋</span>{m.dashboard.newWorkspace} <span aria-hidden="true">↗</span>
-            </button>
+            <div className="flex flex-wrap gap-3">
+              <button type="button" onClick={() => setServersOpen(true)} className="min-h-12 rounded-md border border-[#b6b8ac] bg-white px-5 py-2.5 text-sm font-medium hover:bg-[#eceee3]">
+                {m.deployment.serversButton}
+              </button>
+              <button
+                type="button"
+                onClick={openCreateDialog}
+                disabled={creating}
+                className="brand-button min-h-12 shrink-0 px-5 py-2.5 text-sm"
+              >
+                <span className="text-lg leading-none" aria-hidden="true">＋</span>{m.dashboard.newWorkspace} <span aria-hidden="true">↗</span>
+              </button>
+            </div>
           </div>
 
           {error && (
@@ -209,6 +217,7 @@ export default function WorkspaceDashboard({ userName, canLogout = true }: { use
                   key={w.id}
                   workspace={w}
                   onDelete={deleteWorkspace}
+                  onDeploymentSettings={setDeploymentWorkspace}
                   deleting={deletingId === w.id}
                 />
               ))}
@@ -216,6 +225,21 @@ export default function WorkspaceDashboard({ userName, canLogout = true }: { use
           )}
         </div>
       </main>
+
+      {serversOpen && <ServerSettings onClose={() => setServersOpen(false)} />}
+      {deploymentWorkspace && <DeploymentSettings
+        workspaceId={deploymentWorkspace.id}
+        workspaceName={deploymentWorkspace.name}
+        onWorkspaceRenamed={(name) => {
+          const id = deploymentWorkspace.id;
+          const controller = refreshControllerRef.current;
+          refreshControllerRef.current = null;
+          controller?.abort();
+          setWorkspaces((previous) => previous.map((workspace) => workspace.id === id ? { ...workspace, name } : workspace));
+          setDeploymentWorkspace((previous) => previous?.id === id ? { ...previous, name } : previous);
+        }}
+        onClose={() => setDeploymentWorkspace(null)}
+      />}
 
       <dialog
         ref={dialogRef}

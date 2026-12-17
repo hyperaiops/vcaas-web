@@ -1,0 +1,14 @@
+.indicator {
+  transform: translateX(100%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .indicator {
+    animation: startup-sweep 1s ease-in-out infinite alternate;
+  }
+}
+
+@keyframes startup-sweep {
+  from { transform: translateX(0); }
+  to { transform: translateX(200%); }
+}

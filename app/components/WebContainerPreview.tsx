@@ -34,7 +34,7 @@ type ConsoleSize = "hidden" | "compact" | "expanded";
 type Status = "booting" | "loading" | "installing" | "starting" | "ready" | "stopped" | "error";
 
 const WORKSPACE_ID_FALLBACK = "workspace";
-const PACKAGE_MANAGER_ENV = { npm_config_registry: "https://mirrors.cloud.tencent.com/npm/" };
+const PACKAGE_MANAGER_ENV = { npm_config_registry: "https://registry.npmmirror.com/" };
 
 type BridgeProbe = {
   nonce: string; origin: string; connected: boolean; lastSent: number;
@@ -578,6 +578,21 @@ export default function WebContainerPreview({ workspaceId: workspaceIdProp }: Pr
         {view === "preview" && (
           <>
             <div className="ml-auto" />
+            {status === "ready" && previewUrl && (
+              <IconTooltip label={pv.actionOpenInNewTab}>
+                <a
+                  href={previewUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label={pv.actionOpenInNewTab}
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-[#cbd1c0] bg-white text-[var(--brand-ink)] hover:bg-[#eff5d9]"
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4" aria-hidden="true">
+                    <path d="M13 5h6v6m0-6-8 8m6 0v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1h5" />
+                  </svg>
+                </a>
+              </IconTooltip>
+            )}
             {status === "ready" && (
               <IconTooltip label={pv.actionStopHint}>
                 <button

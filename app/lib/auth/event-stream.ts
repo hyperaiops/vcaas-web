@@ -78,7 +78,7 @@ export function guardedEventStream(
         unsubscribe = result;
         // A release/abort/overflow can occur synchronously inside subscribe.
         if (closed) { try { unsubscribe(); } catch { /* Already closed. */ } return; }
-        keepalive = setInterval(() => enqueue(": keepalive\n\n"), KEEPALIVE_MS);
+        keepalive = setInterval(() => enqueue("event: heartbeat\ndata: {}\n\n"), KEEPALIVE_MS);
       } catch {
         close();
       }

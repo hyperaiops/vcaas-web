@@ -96,7 +96,7 @@ export function invalidateAgentHandle(workspaceId: string): void {
 }
 
 class K8sClientError extends Error {
-  code: "BAD_CONFIG" | "UNKNOWN_WORKSPACE" | "RECONCILE_TIMEOUT" | "K8S";
+  code: "BAD_CONFIG" | "UNKNOWN_WORKSPACE" | "WORKER_OFF" | "RECONCILE_TIMEOUT" | "K8S";
   constructor(code: K8sClientError["code"], message: string) {
     super(message);
     this.code = code;
@@ -134,6 +134,12 @@ function apis(): { custom: k8s.CustomObjectsApi; core: k8s.CoreV1Api; apps: k8s.
     _customApi = kc.makeApiClient(k8s.CustomObjectsApi);
     _coreApi = kc.makeApiClient(k8s.CoreV1Api);
     _appsApi = kc.makeApiClient(k8s.AppsV1Api);
+    for (const api of [_customApi, _coreApi]) {
+      api.addInterceptor((request) => {
+        // Bound read stalls without racing provisioning writes against cleanup.
+        if (request.method === "GET") request.timeout = 10_000;
+      });
+    }
   }
   return { custom: _customApi!, core: _coreApi!, apps: _appsApi! };
 }
@@ -153,7 +159,7 @@ type PiWorker = {
 };
 
 /** Ensure a Ready PiWorker exists for the workspace; return its endpoint + token. */
-export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal): Promise<AgentHandle> {
+export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal, existingOnly = false): Promise<AgentHandle> {
   const startedAt = Date.now();
   const phase = (name: string) => console.log(`[agent:${workspaceId}] ensurePiWorker ${name} (+${Date.now() - startedAt}ms)`);
   signal?.throwIfAborted();
@@ -192,6 +198,9 @@ export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal):
   let pw: PiWorker | null = await safeGet(custom, workspaceId);
   signal?.throwIfAborted();
   if (pw) assertManagedPiWorker(pw);
+  if (existingOnly && (!pw || pw.metadata?.deletionTimestamp)) {
+    throw new K8sClientError("WORKER_OFF", "PiWorker is not running");
+  }
   if (pw?.metadata?.deletionTimestamp) {
     await waitForAbsence(custom, workspaceId, signal);
     pw = null;
@@ -212,6 +221,9 @@ export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal):
     pw = await safeGet(custom, workspaceId);
     signal?.throwIfAborted();
     if (pw) assertManagedPiWorker(pw);
+    if (existingOnly && (!pw || pw.metadata?.deletionTimestamp)) {
+      throw new K8sClientError("WORKER_OFF", "PiWorker is not running");
+    }
     if (pw?.metadata?.deletionTimestamp) {
       await waitForAbsence(custom, workspaceId, signal);
       signal?.throwIfAborted();
@@ -251,7 +263,7 @@ export async function ensurePiWorker(workspaceId: string, signal?: AbortSignal):
       // kubectl reports "Forwarding from" when the local socket binds, which
       // says nothing about the path to the pod — probe the bridge end-to-end
       // before handing the handle to template upload / agent connect.
-      await probeBridge(overrideEndpoint, token);
+      await probeBridge(overrideEndpoint, token, signal);
       phase("probe");
     } catch (err) {
       if (err instanceof PortForwardError) throw new K8sClientError("K8S", err.message);
@@ -352,22 +364,26 @@ export type FileContent = { path: string; encoding: "utf-8" | "base64"; contents
  * token, retried briefly — a just-Ready pod can still reset the first
  * connection while the forward's backend dials in. Throws K8sClientError when
  * the path never comes up. */
-async function probeBridge(endpoint: string, token: string): Promise<void> {
+async function probeBridge(endpoint: string, token: string, signal?: AbortSignal): Promise<void> {
   const base = endpoint.replace(/^ws/, "http").replace(/\/v1\/rpc$/, "");
   const url = `${base}/v1/tree?token=${encodeURIComponent(token)}`;
   const deadline = Date.now() + 30_000;
   let lastError: unknown = null;
   for (let attempt = 0; Date.now() < deadline; attempt++) {
+    signal?.throwIfAborted();
+    const timeout = AbortSignal.timeout(Math.min(5_000, Math.max(1, deadline - Date.now())));
     try {
-      const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+      void res.body?.cancel().catch(() => {});
       if (res.ok) return;
       lastError = new Error(`bridge probe returned ${res.status}`);
       // 4xx means the path works but auth/routing is off — no point retrying.
       if (res.status >= 400 && res.status < 500) break;
     } catch (err) {
+      signal?.throwIfAborted();
       lastError = err;
     }
-    await sleep(Math.min(500 * 2 ** attempt, 4000));
+    await sleep(Math.min(500 * 2 ** attempt, 4000), signal);
   }
   throw new K8sClientError("K8S", `Bridge is unreachable through the port-forward: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
 }
@@ -449,8 +465,8 @@ export type SessionTranscriptMessage = { role: "user" | "assistant"; text: strin
 
 /** List this workspace's persisted Pi sessions, newest first (cwd-verified by
  * the bridge). Returns [] when the volume has no sessions yet. */
-export async function listWorkspaceSessions(handle: AgentHandle): Promise<WorkspaceSession[]> {
-  const res = await bridgeFetch(handle, "/v1/sessions");
+export async function listWorkspaceSessions(handle: AgentHandle, signal?: AbortSignal): Promise<WorkspaceSession[]> {
+  const res = await bridgeFetch(handle, "/v1/sessions", { signal });
   if (!res.ok) await bridgeError(res, "无法读取会话列表。");
   const body = (await res.json()) as { sessions?: WorkspaceSession[] };
   return body.sessions ?? [];

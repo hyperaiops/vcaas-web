@@ -22,7 +22,11 @@ model Workspace {
   // reopening within the window reconnects with --continue, after it a fresh
   // session starts (old sessions stay resumable from the menu).
   lastAgentAt String? @db.VarChar(40) @map("last_agent_at")
+  deployment  WorkspaceDeployment?
 
+  // Required for tenant-bound deployment foreign keys. Unowned legacy rows
+  // remain valid but cannot have a deployment until explicitly assigned.
+  @@unique([id, ownerId], map: "workspaces_id_owner_key")
   @@index([ownerId], map: "workspaces_owner")
   @@map("workspaces")
 }
@@ -52,7 +56,9 @@ model AuthUser {
   issuer   String        @db.VarChar(255)
   subject  String        @db.VarChar(255)
   name     String        @db.VarChar(255)
-  sessions AuthSession[]
+  sessions    AuthSession[]
+  servers     Server[]
+  deployments WorkspaceDeployment[]
 
   @@unique([issuer, subject])
   @@map("auth_users")
@@ -77,4 +83,173 @@ model AuthTransaction {
   expiresAt BigInt @map("expires_at")
 
   @@map("auth_transactions")
+}
+
+// All deployment timestamps are fixed-format UTC ISO-8601 strings, like
+// Workspace. Owner IDs come from authenticated sessions, never request bodies.
+// These foreign keys enforce consistency, not per-request authorization.
+// The SQL migration also has CHECK constraints Prisma cannot represent.
+model Server {
+  id            String @id @db.VarChar(64)
+  ownerId       String @db.VarChar(64) @map("owner_id")
+  name          String @db.VarChar(255)
+  host          String @db.VarChar(255)
+  port          Int    @default(22)
+  sshUser       String @db.VarChar(255) @map("ssh_user")
+  // Only the SSH public key; the corresponding private key is a ServerSecret.
+  publicKey     String @db.Text @map("public_key")
+  // SHA256 fingerprint of the SSH host key, trusted after setup enrollment and authentication.
+  // Changing host, port or host key must clear confirmation before any SSH use.
+  hostKey       String? @db.Text @map("host_key")
+  hostKeyConfirmedAt String? @db.VarChar(40) @map("host_key_confirmed_at")
+  createdAt     String @db.VarChar(40) @map("created_at")
+  updatedAt     String @db.VarChar(40) @map("updated_at")
+  owner         AuthUser @relation(fields: [ownerId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  deployments   WorkspaceDeployment[]
+  jobs          DeploymentJob[]
+  secrets       ServerSecret[]
+
+  @@unique([id, ownerId], map: "servers_id_owner_key")
+  @@unique([ownerId, name], map: "servers_owner_name_key")
+  @@index([ownerId, createdAt], map: "servers_owner_created_idx")
+  @@map("servers")
+}
+
+enum DeploymentMode {
+  STATIC
+  SSR
+}
+
+// One Dokku configuration per workspace. Configuration fields must not contain
+// credentials; confidential values belong in the secret tables below.
+model WorkspaceDeployment {
+  id           String @id @db.VarChar(64)
+  ownerId      String @db.VarChar(64) @map("owner_id")
+  workspaceId  String @unique @db.VarChar(64) @map("workspace_id")
+  serverId     String @db.VarChar(64) @map("server_id")
+  appName      String @db.VarChar(63) @map("app_name")
+  domain       String @db.VarChar(253)
+  mode         DeploymentMode
+  acmeEmail    String @db.VarChar(254) @map("acme_email")
+  version      Int    @default(1)
+  createdAt    String @db.VarChar(40) @map("created_at")
+  updatedAt    String @db.VarChar(40) @map("updated_at")
+  owner        AuthUser @relation(fields: [ownerId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  workspace    Workspace @relation(fields: [workspaceId, ownerId], references: [id, ownerId], onDelete: Cascade, onUpdate: NoAction)
+  server       Server @relation(fields: [serverId, ownerId], references: [id, ownerId], onDelete: Restrict, onUpdate: NoAction)
+  jobs         DeploymentJob[]
+  lease        DeploymentLease?
+  secrets      DeploymentSecret[]
+
+  @@unique([id, ownerId], map: "deploy_configs_id_owner_key")
+  @@unique([workspaceId, ownerId], map: "deploy_configs_workspace_owner_key")
+  @@unique([serverId, appName], map: "deploy_configs_server_app_key")
+  @@index([serverId, ownerId], map: "deploy_configs_server_owner_idx")
+  @@index([ownerId, createdAt], map: "deploy_configs_owner_created_idx")
+  @@map("workspace_deployments")
+}
+
+// Dokku configuration is snapshotted at enqueue time. sourceRevision is only
+// populated after source is frozen; never substitute a live workspace revision.
+// Error codes are sanitized, not logs.
+model DeploymentJob {
+  id             String @id @db.VarChar(64)
+  ownerId        String @db.VarChar(64) @map("owner_id")
+  deploymentId   String @db.VarChar(64) @map("deployment_id")
+  serverId       String @db.VarChar(64) @map("server_id")
+  sourceRevision String? @db.VarChar(64) @map("source_revision")
+  appName        String @db.VarChar(63) @map("app_name")
+  domain         String @db.VarChar(253)
+  mode           DeploymentMode
+  acmeEmail      String @db.VarChar(254) @map("acme_email")
+  status         String @db.VarChar(32)
+  attempt        Int    @default(0)
+  leaseFence     BigInt? @map("lease_fence")
+  errorCode      String? @db.VarChar(64) @map("error_code")
+  createdAt      String @db.VarChar(40) @map("created_at")
+  updatedAt      String @db.VarChar(40) @map("updated_at")
+  startedAt      String? @db.VarChar(40) @map("started_at")
+  finishedAt     String? @db.VarChar(40) @map("finished_at")
+  deployment     WorkspaceDeployment @relation(fields: [deploymentId, ownerId], references: [id, ownerId], onDelete: Cascade, onUpdate: NoAction)
+  server         Server @relation(fields: [serverId, ownerId], references: [id, ownerId], onDelete: Restrict, onUpdate: NoAction)
+  artifacts      DeploymentArtifact[]
+
+  @@unique([id, ownerId, deploymentId], map: "deploy_jobs_id_owner_config_key")
+  @@index([deploymentId, ownerId, createdAt], map: "deploy_jobs_config_created_idx")
+  @@index([deploymentId, ownerId, leaseFence], map: "deploy_jobs_config_fence_idx")
+  @@index([ownerId, createdAt], map: "deploy_jobs_owner_created_idx")
+  @@index([status, createdAt], map: "deploy_jobs_queue_idx")
+  @@index([serverId, ownerId], map: "deploy_jobs_server_owner_idx")
+  @@map("deployment_jobs")
+}
+
+// A durable per-deployment lock row; release clears holder fields, never
+// deletes this row. Acquire atomically increments fence and assigns that value
+// to the claimed job's leaseFence in the same transaction. Renew/release must
+// compare token hash and expiry. A worker must verify the live job, lease and
+// fence before side effects. There is deliberately no lease -> job foreign key:
+// workspace deletion can cascade to both rows without an ordering dependency.
+model DeploymentLease {
+  deploymentId  String @id @db.VarChar(64) @map("deployment_id")
+  ownerId       String @db.VarChar(64) @map("owner_id")
+  holderId      String? @db.VarChar(128) @map("holder_id")
+  tokenHash     String? @db.VarChar(64) @map("token_hash")
+  fence         BigInt @default(0)
+  expiresAt     String? @db.VarChar(40) @map("expires_at")
+  updatedAt     String @db.VarChar(40) @map("updated_at")
+  deployment    WorkspaceDeployment @relation(fields: [deploymentId, ownerId], references: [id, ownerId], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([deploymentId, ownerId], map: "deploy_leases_config_owner_key")
+  @@index([expiresAt], map: "deploy_leases_expiry_idx")
+  @@map("deployment_leases")
+}
+
+// storageKey is an opaque non-credential locator, not a URL containing tokens.
+// Artifact bytes may be sensitive and need separate storage access controls.
+model DeploymentArtifact {
+  id           String @id @db.VarChar(64)
+  ownerId      String @db.VarChar(64) @map("owner_id")
+  deploymentId String @db.VarChar(64) @map("deployment_id")
+  jobId        String @db.VarChar(64) @map("job_id")
+  storageKey   String @db.VarChar(1024) @map("storage_key")
+  sha256       String @db.VarChar(64)
+  sizeBytes    BigInt @map("size_bytes")
+  createdAt    String @db.VarChar(40) @map("created_at")
+  job          DeploymentJob @relation(fields: [jobId, ownerId, deploymentId], references: [id, ownerId, deploymentId], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([jobId, ownerId, deploymentId], map: "deploy_artifacts_job_owner_config_idx")
+  @@index([ownerId, createdAt], map: "deploy_artifacts_owner_created_idx")
+  @@map("deployment_artifacts")
+}
+
+// Values are stored without application-layer encryption. Do not expose them
+// to clients; database and backup encryption are managed separately.
+model ServerSecret {
+  ownerId   String @db.VarChar(64) @map("owner_id")
+  serverId  String @db.VarChar(64) @map("server_id")
+  purpose   String @db.VarChar(128)
+  value     String @db.MediumText
+  createdAt String @db.VarChar(40) @map("created_at")
+  updatedAt String @db.VarChar(40) @map("updated_at")
+  server    Server @relation(fields: [serverId, ownerId], references: [id, ownerId], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([serverId, ownerId, purpose])
+  @@index([ownerId, serverId], map: "server_secrets_owner_server_idx")
+  @@map("server_secrets")
+}
+
+// Values are stored without application-layer encryption and are write-only
+// through the API. Database and backup encryption are managed separately.
+model DeploymentSecret {
+  ownerId      String @db.VarChar(64) @map("owner_id")
+  deploymentId String @db.VarChar(64) @map("deployment_id")
+  purpose      String @db.VarChar(128)
+  value        String @db.MediumText
+  createdAt    String @db.VarChar(40) @map("created_at")
+  updatedAt    String @db.VarChar(40) @map("updated_at")
+  deployment   WorkspaceDeployment @relation(fields: [deploymentId, ownerId], references: [id, ownerId], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([deploymentId, ownerId, purpose])
+  @@index([ownerId, deploymentId], map: "deploy_secrets_owner_config_idx")
+  @@map("deployment_secrets")
 }

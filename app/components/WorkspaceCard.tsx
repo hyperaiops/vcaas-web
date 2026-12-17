@@ -4,14 +4,17 @@ import Link from "next/link";
 import type { WorkspaceSummary } from "@/app/lib/workspace/types";
 import { formatBytes } from "@/app/lib/workspace/types";
 import { useMessages } from "@/app/lib/i18n/context";
+import { LoadingIcon, SettingsIcon, TrashIcon } from "./ActionIcons";
+import IconTooltip from "./IconTooltip";
 
 type Props = {
   workspace: WorkspaceSummary;
   onDelete: (id: string) => Promise<void>;
+  onDeploymentSettings: (workspace: WorkspaceSummary) => void;
   deleting?: boolean;
 };
 
-export default function WorkspaceCard({ workspace, onDelete, deleting }: Props) {
+export default function WorkspaceCard({ workspace, onDelete, onDeploymentSettings, deleting }: Props) {
   const m = useMessages();
   const C = m.workspaceCard;
 
@@ -79,21 +82,34 @@ export default function WorkspaceCard({ workspace, onDelete, deleting }: Props) 
         </div>
       </dl>
 
-      <div className="mt-5 flex items-center gap-3">
+      <button
+        type="button"
+        onClick={() => onDeploymentSettings(workspace)}
+        aria-label={m.deployment.workspaceButtonFor({ name: workspace.name })}
+        className="mt-5 inline-flex min-h-10 items-center justify-center gap-2 rounded-md border border-[#d5d8ca] px-3 py-2 text-[13px] font-medium hover:bg-[#eff5d9]"
+      >
+        <SettingsIcon />{m.deployment.workspaceButton}
+      </button>
+      <div className="mt-3 flex items-center gap-3">
         <Link
           href={`/workspaces/${encodeURIComponent(workspace.id)}`}
           className="brand-button min-h-10 flex-1 px-3 py-2 text-center text-[13px]"
         >
           {C.open} <span aria-hidden="true">↗</span>
         </Link>
-        <button
-          type="button"
-          onClick={handleDelete}
-          disabled={deleting}
-          className="min-h-10 rounded-md border border-[#e8c9c5] px-3 py-2 text-[13px] font-medium text-[#a34a42] hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {deleting ? C.deleting : C.delete}
-        </button>
+        <IconTooltip label={deleting ? C.deleting : C.delete} placement="top">
+          <button
+            type="button"
+            onClick={handleDelete}
+            disabled={deleting}
+            aria-label={deleting ? C.deleting : C.deleteFor({ name: workspace.name })}
+            aria-busy={deleting}
+            className="inline-flex h-11 w-11 items-center justify-center rounded-md border border-[#e8c9c5] text-[#a34a42] hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {deleting ? <LoadingIcon /> : <TrashIcon />}
+          </button>
+        </IconTooltip>
+        {deleting && <span role="status" className="sr-only">{C.deleting}</span>}
       </div>
     </div>
   );

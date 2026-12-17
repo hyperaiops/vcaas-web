@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { authenticatedFetch } from "@/app/lib/auth/client";
 import { parseTranscriptMessages } from "@/app/lib/bridge/transcript";
 import { summarizeSessionPrompt } from "@/app/lib/bridge/session-metadata";
@@ -10,8 +10,9 @@ import type { Messages } from "@/app/lib/i18n/messages";
 import IconTooltip from "./IconTooltip";
 import SessionMenu, { type SessionInfo } from "./SessionMenu";
 import AgentBootScreen from "./AgentBootScreen";
+import AssistantMarkdown from "./AssistantMarkdown";
 
-type TurnPhase = "running" | "retrying" | "compacting" | "stopping" | "uncertain" | "done" | "stopped" | "failed";
+type TurnPhase = "running" | "retrying" | "compacting" | "stopping" | "uncertain" | "interrupted" | "done" | "stopped" | "failed";
 type Message = {
   id: number;
   sourceId?: string;
@@ -35,13 +36,13 @@ type Message = {
 type TurnSnapshot = { id: string; text: string; phase: TurnPhase; activities: Activity[]; truncated?: boolean };
 type AgentStage = "provisioning" | "connecting" | "resuming" | "ready";
 type PiEvent =
-  | { type: "turn_snapshot"; version: 1; sequence: number; busy: boolean; revision: string; revisionReason?: "initial" | "session" | "transport"; switching: boolean; uncertain: boolean; otherTurnLatest?: boolean; stage?: AgentStage; turn?: TurnSnapshot }
+  | { type: "turn_snapshot"; version: 1; sequence: number; busy: boolean; revision: string; revisionReason?: "initial" | "session" | "transport"; switching: boolean; uncertain: boolean; otherTurnLatest?: boolean; stage: AgentStage | "disconnected"; turn?: TurnSnapshot }
   | { type: "turn_event"; version: 1; sequence: number; turnId: string; event:
       | { kind: "text"; delta: string }
       | { kind: "phase"; phase: TurnPhase }
       | { kind: "activity"; activity: Activity } };
 
-const isFinished = (phase: TurnPhase) => phase === "done" || phase === "stopped" || phase === "failed";
+const isFinished = (phase: TurnPhase) => phase === "done" || phase === "stopped" || phase === "failed" || phase === "interrupted";
 
 function stageLabel(m: Messages["agentPanel"], stage: AgentStage): string {
   switch (stage) {
@@ -128,7 +129,10 @@ function activityKey(message: Message): string {
   return message.turnId ? `turn:${message.turnId}` : message.sourceId ? `history:${message.sourceId}` : `message:${message.id}`;
 }
 
-type ConnState = "connecting" | "open" | "closed" | "error";
+type ConnState = "connecting" | "open" | "offline" | "stopped" | "error";
+const STREAM_IDLE_MS = 45_000;
+const START_TIMEOUT_MS = 360_000;
+const RETRY_DELAYS = [500, 1_000, 2_000, 4_000];
 
 const ATTACHMENTS_DIR = ".attachments";
 
@@ -206,12 +210,19 @@ type Activation = {
   cancelPending: boolean;
   historyReady: boolean;
   historyLoading: boolean;
+  historyEpoch: number;
   transcriptRevision: string | null;
   historySupported: boolean | null;
   serverBusy: boolean;
   draft: { text: string; attachments: PendingAttachment[] } | null;
-  readyTimer?: ReturnType<typeof setTimeout>;
-  heartbeatTimer?: ReturnType<typeof setInterval>;
+  streamTimer?: ReturnType<typeof setTimeout>;
+  lastFrameAt: number;
+  startController?: AbortController;
+  recoveringTurnId: string | null;
+  interruptedOnEntryShown?: boolean;
+  retryTimer?: ReturnType<typeof setTimeout>;
+  failures: number;
+  terminal: boolean;
   refreshHistory?: () => void;
   controller: AbortController;
   sse: EventSource | null;
@@ -277,7 +288,12 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
     return () => { cancelled = true; };
   }, [workspaceId]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollContentRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
+  const isStreaming = messages.some((message) => message.streaming);
+  const [hasConnected, setHasConnected] = useState(false);
+  const [canReconnect, setCanReconnect] = useState(true);
+  const showBootScreen = !hasConnected && (conn === "connecting" || (conn === "open" && historyState === "loading"));
   const retainedTurnRef = useRef<string | null>(null);
   const pendingTurnsRef = useRef(new Set<string>());
   const unconfirmedTurnRef = useRef<string | null>(null);
@@ -290,6 +306,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
   // reads events over SSE and sends prompts over POST. Each page activation
   // owns a lease, while the Pi conversation is shared by the workspace session.
   const activeRef = useRef<Activation | null>(null);
+  const reconnectRef = useRef<(() => void) | null>(null);
 
   const restoreDraft = useCallback((lease: Activation) => {
     const draft = lease.draft;
@@ -298,36 +315,79 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
     setAttachments((current) => [...draft.attachments.filter((a) => !current.some((item) => item.path === a.path)), ...current]);
   }, []);
 
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (isStreaming) stickToBottomRef.current = true;
+    if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+  }, [messages, activityOpen, isStreaming, showBootScreen]);
+
   useEffect(() => {
     const el = scrollRef.current;
-    if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [messages]);
+    const content = scrollContentRef.current;
+    if (!el || !content) return;
+
+    // Reconnected/restored chats open at the latest message. Follow later size
+    // changes only while anchored; idle users can still scroll through history.
+    stickToBottomRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      if (frame) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+      });
+    });
+    observer.observe(el);
+    observer.observe(content);
+    return () => {
+      observer.disconnect();
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [showBootScreen]);
 
   useEffect(() => {
     if (!workspaceId) return;
     const wid = workspaceId;
     let activation: Activation;
+    let everReady = false;
+    let allowProvision = true;
+    let suspended = false;
+    const currentLease = (lease: Activation) => !lease.released && activeRef.current === lease;
 
-    function release(lease: Activation) {
+    function closeStream(lease: Activation) {
+      if (lease.streamTimer) clearTimeout(lease.streamTimer);
+      lease.streamTimer = undefined;
+      lease.sse?.close();
+      lease.sse = null;
+      lease.ready = false;
+      lease.recoveringTurnId ??= lease.turnId;
+    }
+
+    function pauseConnection(lease: Activation) {
+      if (lease.retryTimer) clearTimeout(lease.retryTimer);
+      lease.retryTimer = undefined;
+      const start = lease.startController;
+      lease.startController = undefined;
+      start?.abort();
+      closeStream(lease);
+      lease.historyReady = false;
+    }
+
+    function release(lease: Activation, notify = true) {
       if (lease.released) return;
       lease.released = true;
-      lease.ready = false;
-      if (lease.readyTimer) clearTimeout(lease.readyTimer);
-      if (lease.heartbeatTimer) clearInterval(lease.heartbeatTimer);
+      pauseConnection(lease);
       lease.controller.abort();
-      if (lease.sse) {
-        lease.sse.onmessage = null;
-        lease.sse.onerror = null;
-        lease.sse.close();
-      }
       if (activeRef.current === lease) activeRef.current = null;
+      if (!notify) return;
       // Never log response bodies or transport errors: they may contain secrets.
       try {
         void fetch(`${agentBase(wid)}/stop`, {
           method: "POST",
           keepalive: true,
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ clientId: lease.clientId, issuedAt: lease.issuedAt }),
+          body: JSON.stringify({ clientId: lease.clientId, issuedAt: lease.issuedAt, keepWarm: true }),
         }).then((res) => {
           if (!res.ok) console.warn("Agent lease release failed", res.status);
         }).catch(() => { console.warn("Agent lease release request failed"); });
@@ -339,7 +399,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
     async function loadSessionTranscript(lease: Activation, sessionId: string): Promise<Message[]> {
       const res = await authenticatedFetch(
         `${agentBase(wid)}/session?clientId=${encodeURIComponent(lease.clientId)}&sessionId=${encodeURIComponent(sessionId)}`,
-        { cache: "no-store", signal: lease.controller.signal },
+        { cache: "no-store", signal: AbortSignal.any([lease.controller.signal, AbortSignal.timeout(40_000)]) },
       );
       if (!res.ok) throw new Error(`Session transcript request failed (${res.status})`);
       const body: unknown = await res.json();
@@ -351,12 +411,14 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
 
     async function loadHistory(lease: Activation, refresh = false) {
       const revision = lease.revision;
-      const current = () => !lease.released && activeRef.current === lease && lease.revision === revision;
-      if (!current() || !lease.ready || (lease.historyReady && !refresh) || lease.historyLoading) return;
+      const stream = lease.sse;
+      const epoch = lease.historyEpoch;
+      const current = () => currentLease(lease) && lease.ready && lease.sse === stream && lease.revision === revision && lease.historyEpoch === epoch;
+      if (!current() || (lease.historyReady && !refresh) || lease.historyLoading) return;
       lease.historyLoading = true;
       try {
         const res = await authenticatedFetch(`${agentBase(wid)}/session?clientId=${encodeURIComponent(lease.clientId)}`, {
-          cache: "no-store", signal: lease.controller.signal,
+          cache: "no-store", signal: AbortSignal.any([lease.controller.signal, AbortSignal.timeout(15_000)]),
         });
         if (!current()) return;
         if (!res.ok) throw new Error("session list request failed");
@@ -384,270 +446,357 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
                 previous.find((session) => session.id.toLowerCase() === sessionId.toLowerCase())?.summary,
             }];
           }));
-          // Replay once per session revision, independent of the previous
-          // conversation's length or when React commits its reset to welcome.
-          const resumeId = "resumeSessionId" in body && typeof body.resumeSessionId === "string" ? body.resumeSessionId : null;
-          if (resumeId && lease.transcriptRevision !== revision && !sessionMismatchRef.current) {
-            const history = await loadSessionTranscript(lease, resumeId);
-            if (!current()) return;
+          // A warm connection can have an active session without having been
+          // opened via restore. Load that session once the live turn settles.
+          if (!lease.serverBusy && lease.turnId === null && active && lease.transcriptRevision !== revision && !sessionMismatchRef.current) {
+            const history = await loadSessionTranscript(lease, active);
+            if (!current() || lease.serverBusy || lease.turnId !== null) return;
             const restored = history.length > 0 ? history : [welcome];
+            stickToBottomRef.current = true;
             setMessages(restored);
             const summary = summarizeSessionPrompt(history.find((message) => message.role === "user")?.text ?? "");
-            if (summary) setSessions((previous) => previous.map((session) => session.id.toLowerCase() === resumeId.toLowerCase() && !session.summary ? { ...session, summary } : session));
+            if (summary) setSessions((previous) => previous.map((session) => session.id.toLowerCase() === active.toLowerCase() && !session.summary ? { ...session, summary } : session));
             lease.transcriptRevision = revision;
           }
         }
-        lease.historyReady = true;
-        setHistoryState("ready");
+        if (!lease.serverBusy) {
+          lease.historyReady = true;
+          setHasConnected(true);
+          setHistoryState("ready");
+        }
       } catch {
         if (current() && !lease.historyReady) setHistoryState("error");
       } finally {
         lease.historyLoading = false;
-        // A switch can invalidate a request while the next snapshot is waiting
-        // on this single-flight. Start the new revision instead of dropping it.
-        if (!lease.released && activeRef.current === lease && lease.revision !== revision && !lease.historyReady) {
-          void loadHistory(lease);
-        }
+        // A switch or reconnect may invalidate a request that was in flight.
+        if (!current() && currentLease(lease) && lease.ready && !lease.serverBusy && !lease.historyReady) void loadHistory(lease);
       }
     }
 
-    async function connect(lease: Activation) {
-      const current = () => !lease.released && activeRef.current === lease;
+    function retry(lease: Activation) {
+      if (!currentLease(lease) || lease.retryTimer) return;
+      closeStream(lease);
+      lease.historyReady = false;
+      if (suspended || !navigator.onLine) { setConn("offline"); return; }
+      const delay = RETRY_DELAYS[lease.failures++];
+      if (delay === undefined) { setConn("error"); return; }
       setConn("connecting");
-      setAgentStage("provisioning");
+      lease.retryTimer = setTimeout(() => {
+        lease.retryTimer = undefined;
+        run(lease);
+      }, delay + Math.random() * 250);
+    }
+
+    function interrupted(lease: Activation) {
+      if (!lease.turnId) return;
+      const id = lease.streamingId;
+      lease.streamingId = null;
+      lease.turnId = null;
+      lease.draft = null;
+      lease.cancelPending = false;
+      lease.transcriptRevision = null;
+      setSessionNotice("noticeTurnDiscarded");
+      setMessages((previous) => previous.map((message) => message.id === id ? { ...message, streaming: false, phase: "interrupted", notice: undefined } : message));
+      setBusy(false);
+      setStopping(false);
+    }
+
+    async function start(lease: Activation, existingOnly: boolean) {
+      const controller = new AbortController();
+      lease.startController = controller;
+      const current = () => currentLease(lease) && lease.startController === controller;
       try {
-        // Open the server-side agent ws (also ensures the PiWorker CR is Ready).
         const res = await authenticatedFetch(`${agentBase(wid)}/start`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ clientId: lease.clientId, issuedAt: lease.issuedAt }),
-          signal: lease.controller.signal,
+          body: JSON.stringify({ clientId: lease.clientId, issuedAt: lease.issuedAt, existingOnly, recoveringTurnId: lease.recoveringTurnId ?? undefined }),
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(START_TIMEOUT_MS)]),
         });
         if (!current()) return;
-        if (!res.ok) {
-          // Internal-only error (logged, never rendered); keep it locale-neutral.
-          throw new Error(`agent start failed (${res.status})`);
+        if (res.status === 410) {
+          interrupted(lease);
+          release(lease, false);
+          retry(activate(lease.failures));
+        } else if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+          if (res.status === 409) interrupted(lease);
+          lease.terminal = true;
+          setCanReconnect(res.status === 409);
+          setConn(res.status === 409 ? "stopped" : "error");
+        } else if (!res.ok) {
+          retry(lease);
+        } else {
+          const body = await res.json().catch(() => null);
+          if (!current()) return;
+          if (body?.interruptedOnEntry === true && !lease.interruptedOnEntryShown) {
+            lease.interruptedOnEntryShown = true;
+            setSessionNotice("noticeTurnDiscarded");
+          }
+          openEvents(lease);
         }
-        // Subscribe to the agent's SSE event stream.
-        const sse = new EventSource(`${agentBase(wid)}/events?clientId=${encodeURIComponent(lease.clientId)}`);
-        lease.sse = sse;
-        const waitForSnapshot = () => {
-          if (lease.readyTimer) return;
-          lease.readyTimer = setTimeout(() => {
-            if (current() && !lease.ready) setConn("error");
-          }, 15_000);
-        };
-        waitForSnapshot();
-        sse.onmessage = (ev) => {
-          if (!current()) return;
-          let event: PiEvent;
-          try {
-            event = JSON.parse(ev.data) as PiEvent;
-          } catch {
-            return;
-          }
-          if (!event || typeof event !== "object" || event.version !== 1 || !Number.isSafeInteger(event.sequence)) return;
-          if (event.type === "turn_snapshot") {
-            if (event.stage) setAgentStage(event.stage);
-            if (event.sequence < lease.sequence || typeof event.revision !== "string") return;
-            if (lease.revision !== null && lease.revision !== event.revision) {
-              const initiatedHere = lease.sessionActionRevision === lease.revision;
-              lease.sessionActionRevision = null;
-              lease.historyReady = false;
-              setHistoryState("loading");
-              if (event.revisionReason === "transport" && lease.turnId) restoreDraft(lease);
-              if (event.revisionReason !== "transport") {
-                restoreDraft(lease);
-                lease.draft = null;
-                lease.streamingId = null;
-                lease.turnId = null;
-                lease.cancelPending = false;
-                setBusy(false);
-                setStopping(false);
-                if (retainedTurnRef.current && !initiatedHere) {
-                  unconfirmedTurnRef.current ??= retainedTurnRef.current;
-                  sessionMismatchRef.current = true;
-                  setSessionMismatch(true);
-                  setSessionNotice(SESSION_MISMATCH_NOTICE);
-                } else {
-                  sessionMismatchRef.current = false;
-                  setSessionMismatch(false);
-                  stickToBottomRef.current = true;
-                  lease.lastTurnId = null;
-                  retainedTurnRef.current = null;
-                  pendingTurnsRef.current.clear();
-                  unconfirmedTurnRef.current = null;
-                  historyTurnIdsRef.current.clear();
-                  latestActivityKeyRef.current = null;
-                  setActivityOpen({});
-                  setHistoryActivityTruncated(false);
-                  setMessages([welcome]);
-                }
-              }
-            }
-            lease.revision = event.revision;
-            lease.sequence = event.sequence;
-            lease.ready = true;
-            lease.serverBusy = event.busy;
-            if (lease.readyTimer) clearTimeout(lease.readyTimer);
-            lease.readyTimer = undefined;
-            setConn("open");
-            const turn = event.turn;
-            let snapshotActivities: Activity[] | undefined;
-            if (turn && Array.isArray(turn.activities)) {
-              try { snapshotActivities = parseActivities(turn.activities); } catch { /* Ignore malformed activity data. */ }
-            }
-            const ownTurn = !!turn && turn.id === lease.turnId && !isFinished(turn.phase);
-            const otherPageBusy = event.busy && !ownTurn;
-            setOtherBusy(otherPageBusy);
-            setSessionSwitching(event.switching === true);
-            setSessionUncertain(event.uncertain === true || (otherPageBusy && turn?.phase === "uncertain"));
-            if (otherPageBusy && lease.historySupported === true && lease.historyReady) {
-              lease.historyReady = false;
-              setHistoryState("loading");
-            }
-            const ownedSnapshot = !!turn && (turn.id === lease.turnId || turn.id === lease.lastTurnId) &&
-              typeof turn.text === "string" && snapshotActivities !== undefined;
-            if (!event.busy && !event.switching && !event.uncertain && !lease.historyReady) {
-              if (ownedSnapshot && event.otherTurnLatest !== true) {
-                lease.historyReady = true;
-                setHistoryState("ready");
-              } else void loadHistory(lease);
-            }
-            const id = lease.streamingId;
-            if (ownedSnapshot && turn && turn.id === lease.lastTurnId && turn.id !== lease.turnId && isFinished(turn.phase)) {
-              setMessages((prev) => prev.map((message) => message.turnId === turn.id && message.role === "agent"
-                ? { ...message, text: turn.text, activities: snapshotActivities!, phase: turn.phase, streaming: false, truncated: turn.truncated }
-                : message));
-            }
-            const activities = snapshotActivities;
-            if (!turn || turn.id !== lease.turnId || id === null || typeof turn.text !== "string" || !activities) return;
-            setPhase(turn.phase);
-            setStopping(turn.phase === "stopping");
-            setMessages((prev) => prev.map((m) => m.id === id ? {
-              ...m, text: turn.text, activities, phase: turn.phase,
-              notice: (turn.text.length > 0 || activities.length > 0) && m.notice === SEND_UNCERTAIN_NOTICE ? undefined : m.notice,
-              streaming: !isFinished(turn.phase), truncated: turn.truncated,
-            } : m));
-            if (isFinished(turn.phase)) {
-              if (turn.phase === "failed") restoreDraft(lease);
-              lease.draft = null;
-              lease.streamingId = null;
-              lease.turnId = null;
-              lease.cancelPending = false;
-              setBusy(false);
-              setStopping(false);
-            }
-            return;
-          }
-          if (event.type !== "turn_event" || event.sequence <= lease.sequence) return;
-          lease.sequence = event.sequence;
-          const id = lease.streamingId;
-          if (id === null || event.turnId !== lease.turnId) return;
-          const update = event.event;
-          if (!update || typeof update !== "object") return;
-          if (update.kind === "text") {
-            setMessages((prev) => prev.map((m) => m.id === id ? { ...m, text: m.text + update.delta, notice: m.notice === SEND_UNCERTAIN_NOTICE ? undefined : m.notice } : m));
-          } else if (update.kind === "activity") {
-            let item: Activity;
-            try { item = parseActivities([update.activity])![0]; } catch { return; }
-            setMessages((prev) => prev.map((m) => {
-              if (m.id !== id) return m;
-              const activities = m.activities ?? [];
-              const index = activities.findIndex((activity) => activity.id === item.id);
-              if (index < 0 && activities.length >= 100) return { ...m, truncated: true };
-              const next = index < 0 ? [...activities, item] : activities.map((activity, i) => i === index ? item : activity);
-              try {
-                return { ...m, notice: m.notice === SEND_UNCERTAIN_NOTICE ? undefined : m.notice, activities: parseActivities(next) };
-              } catch { return { ...m, truncated: true }; }
-            }));
-          } else if (update.kind === "phase") {
-            setPhase(update.phase);
-            setStopping(update.phase === "stopping");
-            setMessages((prev) => prev.map((m) => m.id === id ? { ...m, phase: update.phase, streaming: !isFinished(update.phase) } : m));
-            if (isFinished(update.phase)) {
-              if (update.phase === "failed") restoreDraft(lease);
-              lease.draft = null;
-              lease.streamingId = null;
-              lease.turnId = null;
-              lease.cancelPending = false;
-              setBusy(false);
-              setStopping(false);
-            }
-          }
-        };
-        sse.onerror = () => {
-          if (!current()) return;
-          // EventSource hides HTTP status codes. Check an authenticated API so
-          // an expired/revoked session navigates to login instead of retrying forever.
-          lease.ready = false;
-          if (lease.historySupported === true) {
-            lease.historyReady = false;
-            setHistoryState("loading");
-          }
-          if (sse.readyState === 2) setConn("error");
-          else { setConn("connecting"); waitForSnapshot(); }
-          void authenticatedFetch(`/api/v1/workspaces/${encodeURIComponent(wid)}`, { cache: "no-store" }).catch(() => {});
-        };
       } catch {
-        if (!current()) return;
-        console.error("agent connect failed");
-        setConn("error");
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: idRef.current++,
-            role: "agent",
-            text: "",
-            textKey: "errorStartFailed",
-          },
-        ]);
+        if (current()) retry(lease);
+      } finally {
+        if (lease.startController === controller) lease.startController = undefined;
       }
     }
 
-    function activate() {
-      activation = {
+    function run(lease: Activation) {
+      if (!currentLease(lease) || lease.startController || lease.sse || suspended) return;
+      if (!navigator.onLine) { setConn("offline"); return; }
+      setConn("connecting");
+      void start(lease, !allowProvision);
+    }
+
+    function openEvents(lease: Activation) {
+      const sse = new EventSource(`${agentBase(wid)}/events?clientId=${encodeURIComponent(lease.clientId)}`);
+      lease.sse = sse;
+      const current = () => currentLease(lease) && lease.sse === sse;
+      const expectFrame = (timeout: number) => {
+        lease.lastFrameAt = Date.now();
+        clearTimeout(lease.streamTimer);
+        lease.streamTimer = setTimeout(() => { if (current()) retry(lease); }, timeout);
+      };
+      expectFrame(15_000);
+      sse.addEventListener("heartbeat", () => {
+        if (!current()) return;
+        expectFrame(STREAM_IDLE_MS);
+        if (lease.ready) lease.refreshHistory?.();
+      });
+      sse.onmessage = (ev) => {
+        if (!current()) return;
+        let event: PiEvent;
+        try {
+          event = JSON.parse(ev.data) as PiEvent;
+        } catch {
+          return;
+        }
+        if (!event || typeof event !== "object" || event.version !== 1 || !Number.isSafeInteger(event.sequence)) return;
+        expectFrame(STREAM_IDLE_MS);
+        if (event.type === "turn_snapshot") {
+          if (typeof event.revision !== "string" || (event.revision === lease.revision && event.sequence < lease.sequence)) return;
+          if (event.stage === "disconnected") { retry(lease); return; }
+          if (event.stage) setAgentStage(event.stage);
+          if (event.stage !== "ready") {
+            lease.ready = false;
+            lease.historyReady = false;
+            setConn("connecting");
+            return;
+          }
+          const turn = event.turn;
+          const recoveringTurnId = lease.recoveringTurnId;
+          const recoveringTurn = recoveringTurnId !== null || (turn?.id === lease.turnId && turn?.phase === "interrupted");
+          lease.recoveringTurnId = null;
+          if (lease.revision !== null && lease.revision !== event.revision) {
+            const initiatedHere = lease.sessionActionRevision === lease.revision;
+            lease.sessionActionRevision = null;
+            lease.historyReady = false;
+            setHistoryState("loading");
+            if (event.revisionReason !== "transport") {
+              const unresolvedTurn = lease.turnId ?? unconfirmedTurnRef.current;
+              interrupted(lease);
+              if (unresolvedTurn && !initiatedHere && !recoveringTurn) {
+                unconfirmedTurnRef.current = unresolvedTurn;
+                sessionMismatchRef.current = true;
+                setSessionMismatch(true);
+                setSessionNotice(SESSION_MISMATCH_NOTICE);
+              } else {
+                sessionMismatchRef.current = false;
+                setSessionMismatch(false);
+                stickToBottomRef.current = true;
+                lease.lastTurnId = null;
+                retainedTurnRef.current = null;
+                pendingTurnsRef.current.clear();
+                unconfirmedTurnRef.current = null;
+                historyTurnIdsRef.current.clear();
+                latestActivityKeyRef.current = null;
+                setActivityOpen({});
+                setHistoryActivityTruncated(false);
+                setMessages([welcome]);
+              }
+            }
+          }
+          lease.revision = event.revision;
+          lease.sequence = event.sequence;
+          lease.ready = true;
+          lease.serverBusy = event.busy;
+          lease.failures = 0;
+          everReady = true;
+          allowProvision = false;
+          setConn("open");
+          // /start fenced the old turn before this stream opened, including a
+          // prompt POST that hadn't reached the server when we disconnected.
+          if (recoveringTurnId && lease.turnId === recoveringTurnId && (turn?.id !== recoveringTurnId || !isFinished(turn.phase))) interrupted(lease);
+          let snapshotActivities: Activity[] | undefined;
+          if (turn && Array.isArray(turn.activities)) {
+            try { snapshotActivities = parseActivities(turn.activities); } catch { /* Ignore malformed activity data. */ }
+          }
+          const ownTurn = !!turn && turn.id === lease.turnId && !isFinished(turn.phase);
+          const otherPageBusy = event.busy && !ownTurn;
+          setOtherBusy(otherPageBusy);
+          setSessionSwitching(event.switching === true);
+          setSessionUncertain(event.uncertain === true || (otherPageBusy && turn?.phase === "uncertain"));
+          if (otherPageBusy) {
+            lease.historyEpoch++;
+            lease.historyReady = false;
+            lease.transcriptRevision = null;
+            setHasConnected(true);
+            setHistoryState("loading");
+          }
+          const ownedSnapshot = !!turn && (turn.id === lease.turnId || turn.id === lease.lastTurnId) &&
+            typeof turn.text === "string" && snapshotActivities !== undefined;
+          if (!event.busy && !event.switching && !event.uncertain) {
+            if (ownedSnapshot && turn.phase !== "interrupted" && event.otherTurnLatest !== true && lease.historySupported !== null) {
+              // The live reply already includes activities not in the saved transcript.
+              lease.transcriptRevision = lease.revision;
+              if (!lease.historyReady) {
+                lease.historyReady = true;
+                setHasConnected(true);
+                setHistoryState("ready");
+              }
+            } else if (!lease.historyReady) {
+              if (event.otherTurnLatest) lease.transcriptRevision = null;
+              void loadHistory(lease);
+            }
+          }
+          const id = lease.streamingId;
+          if (ownedSnapshot && turn && turn.id === lease.lastTurnId && turn.id !== lease.turnId && isFinished(turn.phase)) {
+            setMessages((prev) => prev.map((message) => message.turnId === turn.id && message.role === "agent"
+              ? { ...message, text: turn.text, activities: snapshotActivities!, phase: turn.phase, streaming: false, truncated: turn.truncated }
+              : message));
+          }
+          const activities = snapshotActivities;
+          if (!turn || turn.id !== lease.turnId || id === null || typeof turn.text !== "string" || !activities) return;
+          setPhase(turn.phase);
+          setStopping(turn.phase === "stopping");
+          setMessages((prev) => prev.map((m) => m.id === id ? {
+            ...m, text: turn.text, activities, phase: turn.phase,
+            notice: turn.phase === "interrupted" || ((turn.text.length > 0 || activities.length > 0) && m.notice === SEND_UNCERTAIN_NOTICE) ? undefined : m.notice,
+            streaming: !isFinished(turn.phase), truncated: turn.truncated,
+          } : m));
+          if (isFinished(turn.phase)) {
+            if (turn.phase === "failed" && !recoveringTurn) restoreDraft(lease);
+            lease.draft = null;
+            lease.streamingId = null;
+            lease.turnId = null;
+            lease.cancelPending = false;
+            setBusy(false);
+            setStopping(false);
+            if (turn.phase === "interrupted") {
+              setSessionNotice("noticeTurnDiscarded");
+              lease.historyEpoch++;
+              lease.historyReady = false;
+              lease.transcriptRevision = null;
+              void loadHistory(lease);
+            }
+          }
+          return;
+        }
+        if (event.type !== "turn_event" || event.sequence <= lease.sequence) return;
+        lease.sequence = event.sequence;
+        const id = lease.streamingId;
+        if (id === null || event.turnId !== lease.turnId) return;
+        const update = event.event;
+        if (!update || typeof update !== "object") return;
+        if (update.kind === "text") {
+          setMessages((prev) => prev.map((m) => m.id === id ? { ...m, text: m.text + update.delta, notice: m.notice === SEND_UNCERTAIN_NOTICE ? undefined : m.notice } : m));
+        } else if (update.kind === "activity") {
+          let item: Activity;
+          try { item = parseActivities([update.activity])![0]; } catch { return; }
+          setMessages((prev) => prev.map((m) => {
+            if (m.id !== id) return m;
+            const activities = m.activities ?? [];
+            const index = activities.findIndex((activity) => activity.id === item.id);
+            if (index < 0 && activities.length >= 100) return { ...m, truncated: true };
+            const next = index < 0 ? [...activities, item] : activities.map((activity, i) => i === index ? item : activity);
+            try {
+              return { ...m, notice: m.notice === SEND_UNCERTAIN_NOTICE ? undefined : m.notice, activities: parseActivities(next) };
+            } catch { return { ...m, truncated: true }; }
+          }));
+        } else if (update.kind === "phase") {
+          setPhase(update.phase);
+          setStopping(update.phase === "stopping");
+          setMessages((prev) => prev.map((m) => m.id === id ? { ...m, phase: update.phase, streaming: !isFinished(update.phase) } : m));
+          if (isFinished(update.phase)) {
+            if (update.phase === "failed" && lease.recoveringTurnId !== lease.turnId) restoreDraft(lease);
+            lease.draft = null;
+            lease.streamingId = null;
+            lease.turnId = null;
+            lease.cancelPending = false;
+            setBusy(false);
+            setStopping(false);
+          }
+        }
+      };
+      sse.onerror = () => {
+        if (!current()) return;
+        // Revalidate the lease and fence its pending turn before resubscribing.
+        retry(lease);
+      };
+    }
+
+    function activate(failures = 0) {
+      const lease: Activation = {
         clientId: crypto.randomUUID(), issuedAt: Date.now(), workspaceId: wid,
         released: false, ready: false, streamingId: null, turnId: null, lastTurnId: retainedTurnRef.current,
-        sequence: -1, revision: null, sessionActionPending: false, sessionActionRevision: null, cancelPending: false, historyReady: false, historyLoading: false, transcriptRevision: null, historySupported: null, serverBusy: false,
-        draft: null, controller: new AbortController(), sse: null,
+        sequence: -1, revision: null, sessionActionPending: false, sessionActionRevision: null, cancelPending: false, historyReady: false, historyLoading: false, historyEpoch: 0, transcriptRevision: null, historySupported: null, serverBusy: false,
+        draft: null, controller: new AbortController(), sse: null, recoveringTurnId: null, lastFrameAt: 0, failures, terminal: false,
       };
-      activeRef.current = activation;
+      lease.refreshHistory = () => { void loadHistory(lease, true); };
+      activation = lease;
+      activeRef.current = lease;
       setHistoryState("loading");
-      setSessionSupported(false);
-      setAgentStage("provisioning");
-      setSessions([]);
-      setActiveSession(null);
+      setAgentStage(everReady ? "connecting" : "provisioning");
       setSessionSwitching(false);
       setSessionActionPending(false);
       setSessionUncertain(false);
-      setSessionMismatch(sessionMismatchRef.current);
-      setSessionNotice(sessionMismatchRef.current ? SESSION_MISMATCH_NOTICE : "");
-      setBusy(false);
-      setOtherBusy(false);
-      setStopping(false);
-      setPhase("running");
-      setMessages((prev) => prev.map((m) => m.streaming ? { ...m, streaming: false } : m));
-      // The preview's polling is not guaranteed while this panel is visible;
-      // keep a cheap heartbeat so network loss is observed by the watchdog.
-      activation.refreshHistory = () => { void loadHistory(activation, true); };
-      activation.heartbeatTimer = setInterval(() => {
-        if (!activation.released) activation.refreshHistory?.();
-      }, 20_000);
-      void connect(activation);
+      return lease;
     }
-    const onPageHide = () => release(activation);
+
+    function reconnect(manual = false) {
+      const lease = activation;
+      if (suspended || !currentLease(lease) || (lease.terminal && !manual)) return;
+      if (!manual && lease.sse && Date.now() - lease.lastFrameAt <= STREAM_IDLE_MS) return;
+      if (lease.startController) return;
+      pauseConnection(lease);
+      lease.terminal = false;
+      lease.failures = 0;
+      setCanReconnect(true);
+      if (manual) allowProvision = true;
+      run(lease);
+    }
+
+    const onOffline = () => {
+      if (!currentLease(activation) || activation.terminal) return;
+      pauseConnection(activation);
+      setConn("offline");
+    };
+    const onOnline = () => reconnect();
+    const onVisibility = () => { if (document.visibilityState === "visible") reconnect(); };
+    const onPageHide = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        suspended = true;
+        pauseConnection(activation);
+      } else release(activation);
+    };
     const onPageShow = (event: PageTransitionEvent) => {
       if (!event.persisted) return;
-      release(activation);
-      activate();
+      suspended = false;
+      reconnect();
     };
-    activate();
+    reconnectRef.current = () => reconnect(true);
+    run(activate());
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("pageshow", onPageShow);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      reconnectRef.current = null;
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pageshow", onPageShow);
+      document.removeEventListener("visibilitychange", onVisibility);
       release(activation);
     };
   }, [workspaceId, restoreDraft]);
@@ -717,6 +866,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
     latestActivityKeyRef.current = activityKey(agentMsg);
     setActivityOpen({});
     lease.draft = { text, attachments: ready };
+    setSessionNotice("");
     stickToBottomRef.current = true;
     setMessages((prev) => [...prev, userMsg, agentMsg]);
     setInput("");
@@ -725,23 +875,25 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
     setPhase("running");
     setStopping(false);
 
+    const ownsSend = () => !lease.released && activeRef.current === lease && lease.turnId === turnId && lease.recoveringTurnId !== turnId;
     try {
       const res = await authenticatedFetch(`${agentBase(lease.workspaceId)}/prompt`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ clientId: lease.clientId, turnId, message: body, revision: lease.revision }),
       });
-      if (!res.ok && res.status >= 500 && !lease.released && activeRef.current === lease && lease.turnId === turnId) {
-        restoreDraft(lease);
+      if (res.ok || !ownsSend()) return;
+      if (res.status >= 500) {
         setMessages((prev) => prev.map((m) => m.id === agentMsg.id
           ? { ...m, notice: SEND_UNCERTAIN_NOTICE }
           : m));
-      } else if (!res.ok && !lease.released && activeRef.current === lease && lease.turnId === turnId) {
+      } else {
         // Surface the server's own message (e.g. disk-quota 413) when present;
         // fall back to the catalog notice for generic failures.
         const detail = res.status === 413
           ? ((await res.json().catch(() => null))?.error?.message as string | undefined)
           : undefined;
+        if (!ownsSend()) return;
         setMessages((prev) => prev.map((m) => m.id === agentMsg.id
           ? { ...m, streaming: false, phase: "failed", notice: res.status === 409 ? "noticeSendConflict" : "noticeSendFailed", noticeText: detail }
           : m));
@@ -754,8 +906,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
         lease.cancelPending = false;
       }
     } catch {
-      if (lease.released || activeRef.current !== lease || lease.turnId !== turnId) return;
-      restoreDraft(lease);
+      if (!ownsSend()) return;
       setMessages((prev) => prev.map((m) => m.id === agentMsg.id
         ? { ...m, notice: SEND_UNCERTAIN_NOTICE }
         : m));
@@ -765,7 +916,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
   async function changeSession(action: "new" | "restore", sessionId?: string) {
     const lease = activeRef.current;
     if (!lease || lease.released || !lease.ready || !lease.historyReady || !lease.revision ||
-        lease.serverBusy || lease.sessionActionPending || sessionMismatchRef.current || lease.turnId !== null || !sessionSupported || sessionUncertain) return;
+        lease.serverBusy || lease.sessionActionPending || lease.turnId !== null || !sessionSupported || sessionUncertain) return;
     if (unconfirmedTurnRef.current && !window.confirm(ap.confirmDiscardUnconfirmed)) return;
     lease.sessionActionPending = true;
     lease.sessionActionRevision = lease.revision;
@@ -825,7 +976,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
       });
       if (!res.ok) throw new Error("cancel failed");
     } catch {
-      if (lease.released || activeRef.current !== lease || lease.turnId !== turnId) return;
+      if (lease.released || activeRef.current !== lease || lease.turnId !== turnId || lease.recoveringTurnId === turnId) return;
       lease.cancelPending = false;
       setStopping(false);
       setPhase(previousPhase);
@@ -838,7 +989,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
   const statusLabel =
     conn === "open" ? (sessionMismatch ? ap.statusSessionSwitched : sessionUncertain ? ap.statusSessionUncertain : sessionSwitching || sessionActionPending ? ap.statusSessionSwitching : busy ? workingLabel : otherBusy ? ap.statusOtherBusy : historyState === "error" ? ap.statusHistoryError : historyState === "loading" ? ap.statusHistoryLoading : ap.statusIdle) :
     conn === "connecting" ? ap.statusConnecting :
-    conn === "error" ? ap.statusConnError : ap.statusClosed;
+    conn === "error" ? ap.statusConnError : conn === "stopped" ? ap.statusCloudOff : ap.statusOffline;
   const dotColor =
     conn === "open" ? (busy ? "bg-amber-500 animate-pulse motion-reduce:animate-none" : "bg-[#799b39]") :
     conn === "connecting" ? "bg-amber-500 animate-pulse motion-reduce:animate-none" : "bg-neutral-400";
@@ -858,6 +1009,11 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
             <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
             <span className="relative truncate">{statusLabel}</span>
           </span>
+          {(conn === "error" || conn === "stopped" || (conn === "open" && busy && (phase === "uncertain" || turnUnconfirmed))) && canReconnect && (
+            <button type="button" onClick={() => reconnectRef.current?.()} className="shrink-0 rounded-full border border-[var(--brand-line)] bg-white px-2.5 py-1 text-xs font-medium hover:bg-[var(--brand-paper)]">
+              {conn === "stopped" ? ap.actionStartCloud : ap.actionReconnect}
+            </button>
+          )}
           {quota && quota.usedBytes !== null && (
             <span
               role="status"
@@ -872,7 +1028,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
             sessions={sessions}
             active={activeSession}
             busy={sessionActionPending || sessionSwitching}
-            disabled={conn !== "open" || historyState !== "ready" || !sessionSupported || sessionUncertain || sessionMismatch || busy || otherBusy}
+            disabled={conn !== "open" || historyState !== "ready" || !sessionSupported || sessionUncertain || busy || otherBusy}
             onNew={() => void changeSession("new")}
             onRestore={(id) => void changeSession("restore", id)}
             onOpen={() => activeRef.current?.refreshHistory?.()}
@@ -893,17 +1049,18 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
 
       {/* Messages stay hidden until the agent is connected and its history is
         ready; the startup scene owns the whole chat area, not the input. */}
-      {(conn === "connecting" || (conn === "open" && historyState === "loading")) ? (
+      {showBootScreen ? (
         <AgentBootScreen stage={conn === "open" && historyState === "loading" ? "resuming" : agentStage} />
       ) : (
       <div
         ref={scrollRef}
         onScroll={(event) => {
           const el = event.currentTarget;
-          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+          stickToBottomRef.current = isStreaming || el.scrollHeight - el.scrollTop - el.clientHeight < 48;
         }}
-        className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-5"
+        className="min-h-0 flex-1 overflow-y-auto px-4 py-5"
       >
+        <div ref={scrollContentRef} className="space-y-4">
         {sessionUncertain && <p role="alert" className="text-sm text-red-600">{ap.alertSessionUncertain}</p>}
         {sessionNotice && <p role="alert" className="text-sm text-red-600">{ap[sessionNotice] as string}</p>}
         {historyState === "error" && <p role="alert" className="text-sm text-red-600">{ap.alertHistoryError}</p>}
@@ -916,23 +1073,14 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
             className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}
           >
             <div
-              className={`max-w-[90%] rounded-xl px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap ${
+              className={`min-w-0 max-w-[90%] rounded-xl px-4 py-3 text-sm leading-relaxed ${
                 m.role === "user"
                   ? "rounded-br-sm bg-[#f0ebfe] text-[#4b4268]"
                   : "rounded-bl-sm border border-[#e1e6d8] bg-[#f5f8ed] text-[#3d4637]"
               }`}
             >
-              {m.textKey ? ap[m.textKey] as string : m.text}
-              {m.streaming && m.text && (
-                <span aria-hidden="true" className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-neutral-400 align-text-bottom motion-reduce:animate-none" />
-              )}
-              {m.streaming && !m.text && (
-                <div className="text-[var(--brand-muted)]">
-                  {m.phase === "stopping" ? ap.streamStopping : m.phase === "uncertain" || m.notice === SEND_UNCERTAIN_NOTICE || m.notice === STOP_UNCERTAIN_NOTICE ? ap.streamUncertain : m.phase === "retrying" ? ap.streamRetrying : m.phase === "compacting" ? ap.streamCompacting : ap.streamWorking}
-                </div>
-              )}
               {!!m.activities?.length && (
-                <div className="mt-2 border-t border-[#e1e6d8] pt-2 text-xs text-[#66715c]">
+                <div className={`${m.text || m.textKey || m.streaming ? "mb-2 border-b border-[#e1e6d8] pb-2 " : ""}text-xs text-[#66715c]`}>
                   <button type="button" aria-expanded={expanded} aria-controls={`activity-${m.id}`}
                     onClick={() => setActivityOpen((previous) => ({ ...previous, [key]: !expanded }))}
                     className="flex items-center gap-1 rounded text-left font-medium hover:text-[var(--brand-ink)]">
@@ -940,14 +1088,14 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
                   </button>
                   <section id={`activity-${m.id}`} hidden={!expanded} className="mt-1 space-y-1" aria-label={ap.activityRegion}>
                     {m.activities.map((activity) => {
-                      const status = activity.status === "running" && m.phase === "uncertain" ? "unknown" : activity.status;
+                      const status = activity.status === "running" && (m.phase === "uncertain" || m.phase === "interrupted") ? "unknown" : activity.status;
                       const metrics = activityMetricsLabel(ap, activity.metrics);
                       return <div key={activity.id} className="flex items-start gap-1.5">
                         <span aria-hidden="true">{status === "running" ? "◌" : status === "failed" ? "!" : status === "unknown" ? "?" : "✓"}</span>
                         <div className="min-w-0 flex-1">
                           <div className="break-all">{activityLabel(ap, activity.name)}{activity.detail?.kind === "path" ? ` · ${activity.detail.value}` : ""} · {status === "running" ? ap.activityStatusRunning : status === "failed" ? ap.activityStatusFailed : status === "unknown" ? ap.activityStatusUnknown : ap.activityStatusDone}</div>
                           {metrics && <div className="mt-0.5 text-[var(--brand-muted)]">{metrics}</div>}
-                          {activity.detail?.kind === "command" && <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-white px-2 py-1 font-mono text-[var(--brand-ink)]">{activity.detail.value}</pre>}
+                          {activity.detail?.kind === "command" && <pre className="mt-1 whitespace-pre-wrap break-all rounded bg-white px-2 py-1 font-mono text-[var(--brand-ink)]">{activity.detail.value}</pre>}
                           {(activity.detailTruncated || activity.detail?.truncated) && <div className="mt-0.5">{ap.activityDetailTruncated}</div>}
                           {activity.detail?.escaped && <div className="mt-0.5">{ap.activityDetailEscaped}</div>}
                         </div>
@@ -956,7 +1104,23 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
                   </section>
                 </div>
               )}
+              {m.textKey ? (
+                <div className="whitespace-pre-wrap break-words">{ap[m.textKey] as string}</div>
+              ) : m.role === "user" ? (
+                <div className="whitespace-pre-wrap break-words">{m.text}</div>
+              ) : m.text ? (
+                <AssistantMarkdown content={m.text} />
+              ) : null}
+              {m.streaming && m.text && (
+                <span aria-hidden="true" className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-neutral-400 align-text-bottom motion-reduce:animate-none" />
+              )}
+              {m.streaming && !m.text && (
+                <div className="text-[var(--brand-muted)]">
+                  {m.phase === "stopping" ? ap.streamStopping : m.phase === "uncertain" || m.notice === SEND_UNCERTAIN_NOTICE || m.notice === STOP_UNCERTAIN_NOTICE ? ap.streamUncertain : m.phase === "retrying" ? ap.streamRetrying : m.phase === "compacting" ? ap.streamCompacting : ap.streamWorking}
+                </div>
+              )}
               {m.phase === "uncertain" && <p className="mt-2 text-xs text-red-600">{ap.alertTurnUncertain}</p>}
+              {m.phase === "interrupted" && <p className="mt-2 text-xs text-red-600">{ap.alertTurnInterrupted}</p>}
               {m.phase === "stopped" && <p className="mt-2 text-xs text-neutral-500">{ap.alertTurnStopped}</p>}
               {m.phase === "failed" && !m.notice && !m.noticeText && <p className="mt-2 text-xs text-red-600">{ap.alertTurnFailed}</p>}
               {m.truncated && <p className="mt-2 text-xs text-neutral-500">{ap.alertTurnTruncated}</p>}
@@ -965,6 +1129,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
             </div>
           </div>;
         })}
+        </div>
       </div>
       )}
 
@@ -1057,7 +1222,7 @@ function AgentPanelContent({ workspaceId, maxFileBytes = null }: AgentPanelProps
             }}
             aria-label={ap.inputAriaLabel}
             rows={2}
-            placeholder={conn !== "open" ? (conn === "error" ? ap.placeholderConnError : ap.placeholderConnecting) : sessionMismatch ? ap.placeholderSessionMismatch : busy ? ap.placeholderBusy : otherBusy ? ap.placeholderOtherBusy : ap.placeholderIdle}
+            placeholder={conn !== "open" ? (conn === "connecting" ? ap.placeholderConnecting : conn === "error" ? ap.placeholderConnError : statusLabel) : sessionMismatch ? ap.placeholderSessionMismatch : busy ? ap.placeholderBusy : otherBusy ? ap.placeholderOtherBusy : ap.placeholderIdle}
             disabled={conn !== "open" || busy || otherBusy || sessionMismatch}
             className="min-w-0 flex-1 resize-none bg-transparent px-1.5 py-1 text-sm text-neutral-800 outline-none placeholder:text-neutral-400 disabled:cursor-not-allowed disabled:text-neutral-400"
           />

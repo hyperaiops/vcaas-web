@@ -107,6 +107,13 @@ export async function createWorkspace({ id, name, rootPath, ownerId }: NewWorksp
   }
 }
 
+export async function renameWorkspace(id: string, ownerId: string, name: string): Promise<boolean> {
+  const result = await (await getPrisma()).workspace.updateMany({
+    where: { id, ownerId }, data: { name, updatedAt: new Date().toISOString() },
+  });
+  return result.count === 1;
+}
+
 export async function updateWorkspaceRevision(id: string, revision: string, ownerId: string): Promise<void> {
   await (await getPrisma()).workspace.updateMany({
     where: { id, ownerId }, data: { revision, updatedAt: new Date().toISOString() },

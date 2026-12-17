@@ -25,7 +25,11 @@
     "openid-client": "^6.8.8",
     "react": "19.2.8",
     "react-dom": "19.2.8",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
     "server-only": "^0.0.1",
+    "ssh2": "^1.17.0",
+    "sshpk": "^1.18.0",
     "ws": "^8.21.3"
   },
   "devDependencies": {
@@ -33,6 +37,8 @@
     "@types/node": "^22",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "@types/ssh2": "^1.15.6",
+    "@types/sshpk": "^1.17.5",
     "@types/ws": "^8.18.1",
     "eslint": "^9",
     "eslint-config-next": "16.3.4",
